@@ -1,0 +1,12 @@
+database:
+  url: sqlite:///./data/watcher.sqlite3
+litellm:
+  base_url: https://litellm.example.com/v1
+  ca_bundle_path: null
+  timeout_seconds: 120
+web:
+  host: 0.0.0.0
+  port: 8000
+fx:
+  max_age_days: 3
+data_dir: /tmp/watcher-data

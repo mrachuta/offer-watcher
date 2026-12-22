@@ -1,0 +1,78 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: offer-watcher-config
+  namespace: offer-watcher
+  labels:
+    app: offer-watcher
+data:
+  app.yaml: |
+    database:
+      url: sqlite:///./data/watcher.sqlite3
+    litellm:
+      base_url: https://litellm.example.com/v1
+      ca_bundle_path: null
+      timeout_seconds: 120
+    web:
+      host: 0.0.0.0
+      port: 8000
+    fx:
+      max_age_days: 3
+    data_dir: /tmp/watcher-data
+  lego-vintage.yaml: |
+    id: lego-vintage
+    enabled: false
+    domain: lego_vintage
+    currency: PLN
+    max_price_pln: 60
+    max_age_hours: 2
+    tier2_max_age_hours: 24
+    repost_dedupe: true
+    rules:
+      keywords: [lego, klocki, zestaw]
+      include: [lego]
+      exclude: []
+      max_price: 60
+      day_freshness_hours: 2
+      night_freshness_hours: 6
+      params:
+        region: pan_eu
+        min_year: 1994
+        max_year: 2002
+        excluded_themes: [Technic, DUPLO]
+    platforms:
+      olx:
+        query:
+          - vintage lego
+        interval_seconds: 900
+        max_search_pages: 1
+        price_buffer_pln: 0
+        request_timeout_seconds: 30
+      vinted:
+        queries:
+          - vintage lego
+        interval_seconds: 1800
+        max_search_pages: 1
+        max_detail_fetches: 16
+        detail_interval_seconds: 4
+        detail_retry_delay_seconds: 300
+        price_buffer_pln: 0
+        request_timeout_seconds: 30
+        transport: browser
+    ai:
+      step1_triage:
+        enabled: false
+        model: ""
+        batch_size: 8
+        max_images_per_offer: 3
+        max_images_per_request: 8
+      step2_review:
+        enabled: false
+        text_model: ""
+        vision_model: ""
+        batch_size: 8
+        max_images_per_offer: 4
+        max_images_per_request: 8
+    notifier:
+      type: dry_run
+      channel: "#offers"

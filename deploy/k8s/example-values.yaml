@@ -1,0 +1,11 @@
+# Example only — NEVER commit real credentials.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: offer-watcher-secrets
+  namespace: offer-watcher
+type: Opaque
+stringData:
+  DATABASE_URL: postgresql+psycopg://user:password@db.example.com:5432/offer_watcher
+  LITELLM_API_KEY: CHANGE_ME
+  SLACK_BOT_TOKEN: xoxb-CHANGE_ME

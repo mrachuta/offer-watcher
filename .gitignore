@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments / tooling
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local databases, runtime data and caches
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db-*
+data/
+runtime/
+offer-watcher.db
+*.log
+serve.log
+
+# Browser / Playwright
+vinted-profile/
+ms-playwright/
+
+# IDE and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Internal working documents (kept locally, not published)
+PLAN_V2.md
+SOL_REVIEW.md
+docs/
+deploy/argocd/

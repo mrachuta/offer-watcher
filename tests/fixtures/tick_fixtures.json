@@ -1,0 +1,16 @@
+{
+  "responses": {
+    "https://www.olx.pl/oferty/q-vintage-lego/?search%5Border%5D=created_at:desc": {
+      "status": 200,
+      "body_file": "olx_saved.html"
+    },
+    "https://www.vinted.pl/catalog?search_text=vintage+lego&order=newest_first&page=1": {
+      "status": 200,
+      "body_file": "vinted_catalog_synthetic.html"
+    },
+    "https://www.vinted.pl/items/111": {
+      "status": 200,
+      "body_file": "vinted_detail_synthetic.html"
+    }
+  }
+}

@@ -1,0 +1,386 @@
+"""Local Rebrickable catalog loader and conservative vintage set matching."""
+import csv
+import gzip
+import html
+import re
+import zlib
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+VINTAGE_START = 1994
+VINTAGE_END = 2002
+EXCLUDED_THEME_NAMES = frozenset(('technic', 'duplo'))
+CATALOG_FILES = {'sets': 'sets.csv.gz', 'themes': 'themes.csv.gz'}
+_REQUIRED_COLUMNS = {
+    'sets': frozenset(('set_num', 'name', 'year', 'theme_id')),
+    'themes': frozenset(('id', 'name', 'parent_id')),
+}
+
+_THEME_WORDS = (r'system|city|space|adventure(?:rs|s)?|ninja|castle|pirates?|classic|'
+                r'rock\s+raiders?|insectoids|star\s+wars|rescue|res[- ]?q|divers|western|'
+                r'aquazone|aquanauts|friends|town|time\s+cruisers?|technic|duplo|jack\s+stone')
+_NUMBER = re.compile(r'(?<![\w-])(\d{3,8}(?:-\d+)?)(?![\w-])')
+_ANCHOR = re.compile(
+    r'\b(?:lego(?:[\s:–-]+(?:' + _THEME_WORDS + r'))*|zestaw\w*|set|nr|numer)[\s.:#–-]*$')
+_LEADING = re.compile(r'\s+lego\b')
+_CONTINUATION = re.compile(r'\s*(?:[,/+&]|\bi\b|\boraz\b|\bor\b)\s*')
+_TECHNIC_DUPLO_AHEAD = re.compile(r'\b(?:technic|duplo)[\s.:#–-]*$')
+_NON_SET_AFTER = re.compile(
+    r'^\s*(?:zł|zl|pln|usd|eur|€|\$|pcs\b|szt\b|szt\.|element\w*|klock\w*|'
+    r'częś\w*|czesci\w*|czesc\w*|part\w*|rok\w*\b|r\.)')
+_FIGURE = r'(?:minifig\w*|figur(?:ka|ki|ek|kę|ką|kami|kom|kach)|(?:mini[- ]?)?figures?|postaci)'
+_GADGET = (r'(?:brelok\w*|brelocz\w*|key[- ]?chains?|keyrings?|kub(?:ek|k\w*)|mugs?|'
+           r'ksi[ąa][żz]k\w*|ksi[ąa][żz]ek|books?|gad[żz]et\w*|merchandise|'
+           r'd[łl]ugopis\w*|notes\w*|zegarek|zegarki|watches?|naklejk\w*)')
+_BOX = r'(?:pude[łl]k\w*|box(?:es)?)'
+_MANUAL = r'(?:instrukcj\w*|manual(?:s|e)?|instructions?)'
+_PARTS = r'(?:cz[ęe][śs]ci\w*|cz[ęe][śs]ć|czesci\w*|czesc\w*|parts?)'
+_ACCESSORY_NOUN = rf'(?:{_FIGURE}|{_GADGET}|{_BOX}|{_MANUAL}|{_PARTS})'
+_NON_SET_PRODUCT = rf'(?:(?:zestaw|komplet|pakiet|lot|set(?:\s+of)?)\s+{_FIGURE}|{_FIGURE}|{_GADGET})'
+_NON_SET_TITLE = re.compile(
+    rf'^(?:(?:klocki|lego|{_THEME_WORDS})[\s:–-]+)*(?:{_NON_SET_PRODUCT})\b'
+    rf'|(?:–|—|\s-|:)\s*{_NON_SET_PRODUCT}\b(?!\s+(?:w\s+(?:komplecie|zestawie)|included)\b)'
+    rf'|\b{_FIGURE}\s+(?:z|do|from|for)\s+(?:zestaw\w*|set)\b')
+# Explicit-only markers ("tylko pudełko", "same figurki", "only instructions").
+# A preceding "nie"/"not" is checked separately so "nie tylko pudełko" stays a set.
+_ONLY = r'(?:tylko|wyłącznie|jedynie|sam[aeo]?|only|just)'
+_ONLY_BEFORE = re.compile(
+    rf'(?P<neg>\b(?:nie|not)\s+)?\b{_ONLY}\s+(?:a\s+|an\s+|the\s+)?{_ACCESSORY_NOUN}\b')
+_ONLY_AFTER = re.compile(rf'\b{_ACCESSORY_NOUN}\s+(?:only|just)\b')
+_INCLUSION_CUE = re.compile(
+    r'\b(?:z|ze|with|and|i|oraz|plus|bez|without|no|brak|brakuje|missing|niekomplet\w*|'
+    r'incomplete|complete|komplet\w*|includes?|including|dołącz\w*|dołacz\w*|'
+    r'w\s+komplecie|w\s+zestawie)\b|[+&]')
+_ACCESSORY_PHRASES = re.compile(
+    r'\bpust[ey]\s+pude[łl]k\w*\b'
+    r'|\bempty\s+box(?:es)?\b'
+    rf'|\b{_MANUAL}\s+(?:do|for)\s+(?:zestawu\s+)?(?:lego\b|\d{{3,8}}(?:-\d+)?\b)'
+    r'|\b(?:na|for)\s+(?:cz[ęe][śs]ci\w*|czesci\w*|parts?)\b'
+    r'|\b(?:figurki|minifigurki|figures?|minifigs?)\s+i\s+akcesoria\b'
+    r'|\b(?:figures?|minifigs?)\s+and\s+accessories\b')
+# Legacy bare-ending manual titles, but not inclusion/negation mentions such as
+# "LEGO 1001 with instructions" or "LEGO 1001 no instructions".
+_MANUAL_END = re.compile(
+    r'(?:^|[\s,;:–—-])(?P<manual>instrukcja|instrukcje|instructions?|manual(?:s)?)'
+    r'(?:\s+(?:z|from)\s+\d{4}.*)?\s*$')
+# Explicit accessory lists such as "LEGO 1001 pudełko i instrukcja".
+_ACCESSORY_LIST = re.compile(
+    rf'(?:^|[\s,;:–—-])(?:{_ACCESSORY_NOUN})'
+    rf'(?:(?:\s*[,/+&]\s*|\s+(?:i|oraz|and)\s+)(?:{_ACCESSORY_NOUN}))+\s*$')
+_SET_CONTENT = re.compile(
+    r'\b(?:klock\w*|klocek|bricks?|element\w*|pieces?)\b'
+    r'|\b(?:komplet\w*|complete)\s+(?:zestaw\w*|set\w*)\b'
+    r'|\b(?:zestaw\w*|set)\s+(?:komplet\w*|complete|included)\b'
+    r'|\b(?:pełn\w*|cał\w*|full)\s+(?:zestaw\w*|set)\b')
+_NEGATION_BEFORE = re.compile(
+    r'\b(?:bez|brak|brakuje|missing|no|without|not|nie)\b(?:\s+\S+){0,2}\s*$')
+
+
+def _mentions_set_content(text):
+    for match in _SET_CONTENT.finditer(text):
+        if not _NEGATION_BEFORE.search(text[:match.start()]):
+            return True
+    return False
+
+
+def _is_accessory_only(text):
+    if _mentions_set_content(text):
+        return False
+    if _NON_SET_TITLE.search(text) or _ACCESSORY_PHRASES.search(text):
+        return True
+    manual_end = _MANUAL_END.search(text)
+    if manual_end and not _INCLUSION_CUE.search(text[:manual_end.start()]):
+        return True
+    for match in _ONLY_BEFORE.finditer(text):
+        if match.group('neg') is None:
+            return True
+    for match in _ONLY_AFTER.finditer(text):
+        if not _INCLUSION_CUE.search(text[:match.start()]):
+            return True
+    for match in _ACCESSORY_LIST.finditer(text):
+        if not _INCLUSION_CUE.search(text[:match.start()]):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class SetRecord:
+    set_num: str
+    name: str
+    year: int
+    theme_id: str
+    img_url: str = ''
+
+
+@dataclass(frozen=True)
+class ThemeRecord:
+    id: str
+    name: str
+    parent_id: str | None
+
+
+@dataclass(frozen=True)
+class CatalogDecision:
+    """Result of conservative identity extraction: eligible, accessory-only, rejected, ambiguous, or missing."""
+    status: str
+    set_nums: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+
+def _read_gz_csv(path, label):
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError(f'Catalog {label} file is not an existing file: {path}')
+    try:
+        with gzip.open(path, 'rt', encoding='utf-8-sig', newline='') as file:
+            reader = csv.DictReader(file)
+            if reader.fieldnames is None:
+                raise ValueError(f'Invalid catalog {label} CSV: missing header')
+            missing = _REQUIRED_COLUMNS[label] - set(reader.fieldnames)
+            if missing:
+                raise ValueError(f'Invalid catalog {label} CSV columns; missing: '
+                                 + ', '.join(sorted(missing)))
+            rows = []
+            for row in reader:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError(f'Invalid catalog {label} CSV row shape')
+                rows.append(row)
+            return rows
+    except ValueError:
+        raise
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError, csv.Error) as exc:
+        raise ValueError(f'Unable to read catalog {label} file: {exc}') from exc
+
+
+def _field(row, name, label):
+    value = row.get(name, '')
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'Invalid catalog {label} CSV: empty {name}')
+    return value.strip()
+
+
+def _theme_rows(rows):
+    themes = {}
+    for row in rows:
+        theme_id = _field(row, 'id', 'themes')
+        key = theme_id.casefold()
+        if key in themes:
+            raise ValueError(f'Invalid catalog themes CSV: duplicate id {theme_id!r}')
+        parent = row.get('parent_id', '')
+        if not isinstance(parent, str):
+            raise ValueError('Invalid catalog themes CSV: non-text parent_id')
+        parent_id = parent.strip() or None
+        themes[key] = ThemeRecord(theme_id, _field(row, 'name', 'themes'), parent_id)
+    parent_keys = {}
+    for key, theme in themes.items():
+        if theme.parent_id is not None:
+            parent_key = theme.parent_id.casefold()
+            if parent_key == key:
+                raise ValueError(f'Invalid catalog themes CSV: self parent for {theme.id!r}')
+            if parent_key not in themes:
+                raise ValueError(f'Invalid catalog themes CSV: missing parent {theme.parent_id!r}')
+            parent_keys[key] = parent_key
+    # Reject cycles and compute whether each theme has Technic/DUPLO anywhere in its ancestry.
+    excluded = {}
+    for key in themes:
+        node, trail = key, []
+        while node is not None and node not in excluded:
+            if node in trail:
+                raise ValueError('Invalid catalog themes CSV: theme ancestry cycle')
+            trail.append(node)
+            node = parent_keys.get(node)
+        result = bool(node and excluded[node])
+        for visited in reversed(trail):
+            result = result or themes[visited].name.casefold() in EXCLUDED_THEME_NAMES
+            excluded[visited] = result
+    return themes, excluded
+
+
+def _set_rows(rows, themes):
+    sets = []
+    seen = set()
+    for row in rows:
+        set_num = _field(row, 'set_num', 'sets')
+        key = set_num.casefold()
+        if key in seen:
+            raise ValueError(f'Invalid catalog sets CSV: duplicate set_num {set_num!r}')
+        seen.add(key)
+        year_text = _field(row, 'year', 'sets')
+        try:
+            year = int(year_text)
+        except ValueError as exc:
+            raise ValueError(f'Invalid catalog sets CSV: invalid year {year_text!r}') from exc
+        if year <= 0:
+            raise ValueError(f'Invalid catalog sets CSV: invalid year {year_text!r}')
+        theme_id = _field(row, 'theme_id', 'sets')
+        if theme_id.casefold() not in themes:
+            raise ValueError(f'Invalid catalog sets CSV: unknown theme_id {theme_id!r}')
+        img_url = str(row.get('img_url') or '').strip()
+        if not img_url.startswith('https://cdn.rebrickable.com/'):
+            img_url = ''
+        sets.append(SetRecord(set_num, _field(row, 'name', 'sets'), year, theme_id, img_url))
+    return sets
+
+
+class Catalog:
+    """All-years set index with policy checks for 1994-2002 non-Technic/DUPLO sets."""
+
+    def __init__(self, sets, themes):
+        theme_rows = [ThemeRecord(str(t.id), str(t.name), t.parent_id) for t in themes]
+        set_rows = list(sets)
+        themes_by_id, excluded = _theme_rows([
+            {'id': t.id, 'name': t.name, 'parent_id': t.parent_id or ''} for t in theme_rows])
+        self.themes = themes_by_id
+        self._excluded_themes = excluded
+        self.sets = _set_rows([{
+            'set_num': s.set_num, 'name': s.name, 'year': str(s.year), 'theme_id': s.theme_id,
+            'img_url': getattr(s, 'img_url', ''),
+        } for s in set_rows], self.themes)
+        self.by_num = defaultdict(list)
+        self.by_name = defaultdict(list)
+        for row in self.sets:
+            self.by_num[row.set_num.split('-', 1)[0].casefold()].append(row)
+            if len(row.name.strip()) >= 5:
+                self.by_name[row.name.casefold()].append(row)
+
+    def _excluded(self, row):
+        return self._excluded_themes.get(row.theme_id.casefold(), True)
+
+    def _eligible_row(self, row):
+        return VINTAGE_START <= row.year <= VINTAGE_END and not self._excluded(row)
+
+    def _row_for_token(self, token, text):
+        base = token.split('-', 1)[0]
+        rows = list(self.by_num.get(base, ()))
+        if '-' in token:
+            rows = [row for row in rows if row.set_num.casefold() == token.casefold()]
+            return ('matched', rows[0]) if len(rows) == 1 else (None, None)
+        if len(rows) == 1:
+            return 'matched', rows[0]
+        if len(rows) > 1:
+            named = [row for row in rows
+                     if re.search(r'(?<!\w)' + re.escape(row.name.casefold()) + r'(?!\w)', text)]
+            if len(named) == 1:
+                return 'matched', named[0]
+            return 'ambiguous', base
+        return None, None
+
+    def classify(self, title):
+        """Classify a listing title; only a unique, strongly evidenced identity can reject."""
+        if not isinstance(title, str) or not title.strip():
+            return CatalogDecision('missing')
+        text = re.sub(
+            r'\s+', ' ',
+            html.unescape(re.sub(r'<[^>]+>', ' ', title)).casefold()).strip()
+        accessory_only = _is_accessory_only(text)
+        candidates = {}
+        ambiguous = set()
+        previous = None
+        for match in _NUMBER.finditer(text):
+            before, after = text[:match.start()], text[match.end():]
+            if _NON_SET_AFTER.match(after):
+                continue
+            base = match.group(1).split('-', 1)[0]
+            if base not in self.by_num:
+                continue
+            anchored = bool(_ANCHOR.search(before))
+            leading = not before.strip() and bool(_LEADING.match(after))
+            listed = previous is not None and bool(_CONTINUATION.fullmatch(text[previous:match.start()]))
+            if not (anchored or leading or listed):
+                continue
+            previous = match.end()
+            result, value = self._row_for_token(match.group(1), text)
+            if result == 'matched' and isinstance(value, SetRecord):
+                candidates[value.set_num] = (value, bool(_TECHNIC_DUPLO_AHEAD.search(before)))
+            elif result == 'ambiguous' and isinstance(value, str):
+                ambiguous.add(value)
+
+        if not candidates and not ambiguous and re.search(r'\b(?:lego|klocki)\b', text):
+            # Common listings put words between the brand/theme and the number
+            # ("Lego Space Exploriens Hovertron 6815").  When no anchored number
+            # matched, accept one unambiguous set-number-shaped token (4-6 digits
+            # or an explicit -n suffix) that is not a unit/quantity/piece count.
+            fallback = {}
+            for match in _NUMBER.finditer(text):
+                token = match.group(1)
+                before, after = text[:match.start()], text[match.end():]
+                if _NON_SET_AFTER.match(after):
+                    continue
+                if re.search(r'(?:zł|pln|szt\.?|element\w*|klock\w*|ilo[sś][ćc]\w*|wiek\w*|'
+                             r'\blat\b|cm|mm)\s*$', before):
+                    continue
+                base = token.split('-', 1)[0]
+                if base not in self.by_num:
+                    continue
+                if '-' not in token and not (4 <= len(base) <= 6):
+                    continue
+                outcome, value = self._row_for_token(token, text)
+                if outcome == 'matched' and isinstance(value, SetRecord):
+                    fallback[value.set_num] = value
+            if len(fallback) == 1:
+                value = next(iter(fallback.values()))
+                candidates[value.set_num] = (value, bool(_TECHNIC_DUPLO_AHEAD.search(text)))
+
+        if accessory_only:
+            if len(candidates) <= 1 and not ambiguous:
+                return CatalogDecision('accessory_only')
+            # Mixed or ambiguous evidence keeps the broader veto pending.
+            return CatalogDecision('missing')
+
+        if not candidates and not ambiguous and not _NUMBER.search(text):
+            name = re.sub(r'^(?:klocki\s+)?lego\s+', '', text).strip(' -–:')
+            while name:
+                rows = self.by_name.get(name, [])
+                if len(name.split()) >= 2 and len(rows) == 1:
+                    candidates[rows[0].set_num] = (rows[0], False)
+                    break
+                after = re.sub(r'^(?:' + _THEME_WORDS + r')[\s:–-]+', '', name)
+                if name == after:
+                    break
+                name = after
+
+        eligible = sorted(set_num for set_num, (row, context_excluded) in candidates.items()
+                          if not context_excluded and self._eligible_row(row))
+        if eligible:
+            return CatalogDecision('eligible', tuple(eligible))
+        if ambiguous:
+            return CatalogDecision('ambiguous')
+        if candidates:
+            reasons = set()
+            for row, context_excluded in candidates.values():
+                if context_excluded or self._excluded(row):
+                    reasons.add('excluded_theme')
+                if not VINTAGE_START <= row.year <= VINTAGE_END:
+                    reasons.add('year')
+            return CatalogDecision('rejected', tuple(sorted(candidates)), tuple(sorted(reasons)))
+        return CatalogDecision('missing')
+
+    @classmethod
+    def from_csv_gz(cls, sets_path, themes_path):
+        theme_rows = _read_gz_csv(themes_path, 'themes')
+        set_rows = _read_gz_csv(sets_path, 'sets')
+        themes_by_id, excluded = _theme_rows(theme_rows)
+        sets = _set_rows(set_rows, themes_by_id)
+        catalog = cls.__new__(cls)
+        catalog.themes = themes_by_id
+        catalog._excluded_themes = excluded
+        catalog.sets = sets
+        catalog.by_num = defaultdict(list)
+        catalog.by_name = defaultdict(list)
+        for row in sets:
+            catalog.by_num[row.set_num.split('-', 1)[0].casefold()].append(row)
+            if len(row.name.strip()) >= 5:
+                catalog.by_name[row.name.casefold()].append(row)
+        return catalog
+
+
+def load_catalog(sets_path, themes_path):
+    return Catalog.from_csv_gz(sets_path, themes_path)
+
+
+def load_catalog_dir(directory):
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise ValueError(f'Catalog path is not a directory: {directory}')
+    return load_catalog(directory / CATALOG_FILES['sets'], directory / CATALOG_FILES['themes'])

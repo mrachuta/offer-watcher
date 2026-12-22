@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: offer-watcher
+  namespace: offer-watcher
+  labels:
+    app: offer-watcher
+spec:
+  selector:
+    app: offer-watcher
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

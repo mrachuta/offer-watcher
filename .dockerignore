@@ -1,0 +1,15 @@
+.venv
+.git
+.pytest_cache
+__pycache__
+*.pyc
+offer-watcher.db
+offer-watcher-snapshots
+dist
+runtime
+
+.env
+.env.*
+*.log
+runtime
+data

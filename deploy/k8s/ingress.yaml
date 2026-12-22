@@ -1,0 +1,22 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: offer-watcher
+  namespace: offer-watcher
+  annotations:
+    kubernetes.io/ingress.class: traefik
+spec:
+  rules:
+    - host: offers.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: offer-watcher
+                port:
+                  name: http
+  tls:
+    - hosts:
+        - offers.example.com
