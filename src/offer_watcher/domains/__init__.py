@@ -13,16 +13,23 @@ def get_domain(watcher, catalog=None):
     """Build the domain plugin named in watcher YAML (no Python change per watcher)."""
     name = getattr(watcher, 'domain', 'lego_vintage')
     if name == 'lego_vintage':
-        params = dict(getattr(watcher.rules, 'params', {}) or {})
+        params = watcher.lego_params()
+        allow_keywords, block_keywords = watcher.keyword_rules
         return LegoVintageDomain(
             max_price=watcher.price_cap(),
             day_hours=watcher.day_window_hours(),
             night_hours=watcher.night_window_hours(),
-            excluded_themes=params.get('excluded_themes') or ('Technic', 'DUPLO'),
-            min_year=int(params.get('min_year', 1994)),
-            max_year=int(params.get('max_year', 2002)),
+            excluded_themes=params.excluded_themes,
+            min_year=params.min_year,
+            max_year=params.max_year,
             catalog=catalog,
-            unconfirmed_min_confidence=float(params.get('unconfirmed_min_confidence', 0.9)),
+            unconfirmed_min_confidence=params.unconfirmed_min_confidence,
+            triage_prompt=watcher.ai.step1_triage.prompt,
+            review_prompt=watcher.ai.step2_review.prompt,
+            allow_keywords=allow_keywords,
+            block_keywords=block_keywords,
+            apparel_brands=params.apparel_brands,
+            suspicious_title_tokens=params.suspicious_title_tokens,
         )
     if name == 'generic':
         return GenericDomain(watcher)

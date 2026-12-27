@@ -69,7 +69,8 @@ def _price(listing: NormalizedListing, max_price: Decimal):
     return amount, None
 
 
-def _catalog_result(decision, amount, original_price, original_currency, freshness_source):
+def _catalog_result(decision, amount, original_price, original_currency, freshness_source,
+                    policy=None):
     if decision.status == 'eligible':
         return PrefilterResult('pending_review',
                                'prefilter passed; catalog match ' + ', '.join(decision.set_nums),
@@ -81,10 +82,12 @@ def _catalog_result(decision, amount, original_price, original_currency, freshne
                                amount, original_price, original_currency, freshness_source)
     if decision.status == 'rejected':
         reasons = set(decision.reasons)
+        low = getattr(policy, 'min_year', 1994)
+        high = getattr(policy, 'max_year', 2002)
         if reasons == {'year'}:
-            reason = 'catalog set outside 1994-2002 vintage range'
+            reason = f'catalog set outside {low}-{high} vintage range'
         elif reasons == {'excluded_theme'}:
-            reason = 'catalog set excluded as Technic/DUPLO'
+            reason = 'catalog set in excluded theme'
         else:
             reason = 'catalog set outside vintage policy (year and excluded theme)'
         return PrefilterResult('rejected', reason)
@@ -127,7 +130,8 @@ def prefilter(listing: NormalizedListing, now: datetime, max_price: Decimal = DE
     if now - posted <= window:
         if catalog is not None:
             return _catalog_result(catalog.classify(listing.title), amount, original_price,
-                                   original_currency, 'posted')
+                                   original_currency, 'posted',
+                                   policy=getattr(catalog, 'policy', None))
         return PrefilterResult('pending_review', 'prefilter passed', amount, original_price,
                                original_currency, 'posted')
 
@@ -142,6 +146,7 @@ def prefilter(listing: NormalizedListing, now: datetime, max_price: Decimal = DE
         return PrefilterResult('rejected', 'outside posting and refresh window')
     if catalog is not None:
         return _catalog_result(catalog.classify(listing.title), amount, original_price,
-                               original_currency, 'refreshed')
+                               original_currency, 'refreshed',
+                               policy=getattr(catalog, 'policy', None))
     return PrefilterResult('pending_review', 'prefilter passed', amount, original_price,
                            original_currency, 'refreshed')

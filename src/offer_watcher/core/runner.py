@@ -45,10 +45,12 @@ def parse_roles(spec: str | None) -> list[str]:
     return roles
 
 
-def _download_catalog(directory: Path, filename: str, timeout: float = 60):
+def _download_catalog(directory: Path, filename: str, timeout: float = 60,
+                      base_url: str = CATALOG_URL):
     target = directory / filename
     tmp = directory / (filename + '.part')
-    request = urllib.request.Request(CATALOG_URL + filename,
+    url = base_url.rstrip('/') + '/' + filename
+    request = urllib.request.Request(url,
                                      headers={'User-Agent': 'Offer-Watcher/0.1'})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -123,7 +125,7 @@ class RoleRunner:
         self._llm = llm
         self._server = None
         self._catalog = None
-        self._catalog_day = None
+        self._catalog_checked_at = None
         self._fx = None
         self._fx_day = None
         self._refresh_lock = threading.RLock()
@@ -143,13 +145,25 @@ class RoleRunner:
         return self._llm
 
     def _catalog_for(self):
-        today = datetime.now(timezone.utc).date()
+        cfg = getattr(self.app_cfg, 'catalog', None)
+        max_age = getattr(cfg, 'max_age_seconds', 86400)
+        now = time.time()
         with self._refresh_lock:
-            if self._catalog_day != today:
-                self._catalog = ensure_catalog(
-                    self.app_cfg.data_dir or None, downloader=self.downloader,
-                    now=datetime.now(timezone.utc).timestamp())
-                self._catalog_day = today
+            last = getattr(self, '_catalog_checked_at', None)
+            if self._catalog is not None and last is not None and now - last < max_age:
+                return self._catalog
+            downloader = self.downloader
+            if downloader is _download_catalog:
+                base_url = getattr(cfg, 'url', CATALOG_URL)
+                timeout = getattr(cfg, 'timeout_seconds', 60)
+
+                def downloader(directory, filename, *, _base=base_url, _timeout=timeout):
+                    return _download_catalog(directory, filename, timeout=_timeout,
+                                             base_url=_base)
+            self._catalog = ensure_catalog(
+                self.app_cfg.data_dir or None, max_age_seconds=max_age,
+                downloader=downloader, now=now)
+            self._catalog_checked_at = now
             return self._catalog
 
     def _fx_for(self):
@@ -180,6 +194,7 @@ class RoleRunner:
                 result = run_tick(
                     self.repository, watcher, platform, now=now,
                     catalog=self._catalog_for(), fx=self._fx_for(), domain=domain,
+                    max_rate_age_days=getattr(self.app_cfg.fx, 'max_age_days', 3),
                     owner=f'runner:{watcher.id}:{platform}', data_dir=self.app_cfg.data_dir)
             except Exception as exc:  # keep the loop alive; surface the error type
                 _LOG.warning('scrape %s/%s raised %s: %s', watcher.id, platform,

@@ -9,4 +9,8 @@ web:
   port: 8000
 fx:
   max_age_days: 3
+catalog:
+  url: https://cdn.rebrickable.com/media/downloads/
+  max_age_seconds: 86400
+  timeout_seconds: 60
 data_dir: /tmp/watcher-data

@@ -48,6 +48,55 @@ def test_invalid_yaml_fails_fast(tmp_path):
         encoding='utf-8')
     with pytest.raises(ValidationError, match='min_year/max_year'):
         load_config(_app(tmp_path), watchers)
+    (watchers / 'a.yaml').write_text(
+        WATCHER.replace('excluded_themes: [Technic, DUPLO, "Alpha Team", "Jack Stone"]',
+                        'excluded_theme: [Typo]'),
+        encoding='utf-8')
+    with pytest.raises(ValidationError):
+        load_config(_app(tmp_path), watchers)
+    (watchers / 'a.yaml').write_text(
+        WATCHER.replace('excluded_themes: [Technic, DUPLO, "Alpha Team", "Jack Stone"]',
+                        'excluded_themes: Alpha Team'),
+        encoding='utf-8')
+    with pytest.raises(ValidationError):
+        load_config(_app(tmp_path), watchers)
+    (watchers / 'a.yaml').write_text(
+        WATCHER.replace('currency: PLN', 'currency: USD'),
+        encoding='utf-8')
+    with pytest.raises(ValidationError):
+        load_config(_app(tmp_path), watchers)
+    (watchers / 'a.yaml').write_text(
+        WATCHER.replace('  olx:\n    query:', '  olx:\n    max_detail_fetches: 1\n    query:'),
+        encoding='utf-8')
+    with pytest.raises(ValidationError):
+        load_config(_app(tmp_path), watchers)
+
+
+def test_lego_policy_params_are_loaded_from_watcher_yaml(tmp_path):
+    app, watchers = load_config(_app(tmp_path), ROOT / 'configs/watchers')
+    params = watchers[0].lego_params()
+    assert params.min_year == 1994 and params.max_year == 2002
+    assert params.excluded_themes == ['Technic', 'DUPLO', 'Alpha Team', 'Jack Stone']
+    assert params.apparel_brands and params.suspicious_title_tokens
+    assert app.catalog.url.startswith('https://cdn.rebrickable.com/')
+    assert app.catalog.max_age_seconds == 86400 and app.fx.max_age_days == 3
+
+
+def test_legacy_watcher_keys_still_validate_for_compatibility(tmp_path):
+    watchers = tmp_path / 'watchers'
+    watchers.mkdir()
+    legacy = (WATCHER
+              .replace('max_age_hours: 2\n', 'max_age_hours: 2\ntier2_max_age_hours: 24\nrepost_dedupe: true\n')
+              .replace('rules:\n', 'rules:\n  keywords: [lego, klocki]\n  include: [lego]\n  exclude: []\n')
+              .replace('  params:\n', '  params:\n    region: pan_eu\n')
+              .replace('    request_timeout_seconds: 30\n  vinted:', '    request_timeout_seconds: 30\n    price_buffer_pln: 0\n  vinted:'))
+    (watchers / 'a.yaml').write_text(legacy, encoding='utf-8')
+    _, loaded = load_config(_app(tmp_path), watchers)
+    watcher = loaded[0]
+    assert watcher.tier2_max_age_hours == 24 and watcher.repost_dedupe is True
+    assert watcher.rules.keywords == ['lego', 'klocki']
+    assert watcher.platforms['olx'].price_buffer_pln == 0
+    assert watcher.lego_params().region == 'pan_eu'
 
 
 def test_legacy_ai_and_slack_shapes_map_to_v2(tmp_path):

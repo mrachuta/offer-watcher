@@ -113,6 +113,77 @@ def test_cli_offers_and_admin_commands_on_sqlite(tmp_path, capsys):
     engine.dispose()
 
 
+def test_download_catalog_uses_configured_url_and_timeout(tmp_path, monkeypatch):
+    from offer_watcher.core import runner
+    seen = {}
+
+    class Response:
+        def __init__(self):
+            self.chunks = [b'fake-catalog-bytes']
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            return self.chunks.pop(0) if self.chunks else b''
+
+    def fake_urlopen(request, timeout=0):
+        seen['url'] = request.full_url
+        seen['timeout'] = timeout
+        return Response()
+
+    monkeypatch.setattr(runner.urllib.request, 'urlopen', fake_urlopen)
+    assert runner._download_catalog(tmp_path, 'sets.csv.gz', timeout=15,
+                                    base_url='https://catalog.example/downloads/')
+    assert seen == {'url': 'https://catalog.example/downloads/sets.csv.gz', 'timeout': 15}
+    assert (tmp_path / 'sets.csv.gz').read_bytes() == b'fake-catalog-bytes'
+
+
+def test_runner_passes_catalog_refresh_config(tmp_path, monkeypatch):
+    from offer_watcher.core import runner as runner_module
+    app, watchers = _config(tmp_path)
+    from offer_watcher.config import load_config
+    app_cfg, _ = load_config(app, watchers)
+    app_cfg.catalog.max_age_seconds = 120
+    app_cfg.catalog.url = 'https://catalog.example/downloads/'
+    app_cfg.catalog.timeout_seconds = 15
+    captured = {}
+    seen = {}
+
+    class Response:
+        def __init__(self):
+            self.chunks = [b'catalog-bytes']
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            return self.chunks.pop(0) if self.chunks else b''
+
+    def fake_urlopen(request, timeout=0):
+        seen['url'] = request.full_url
+        seen['timeout'] = timeout
+        return Response()
+
+    def fake_ensure(data_dir, *, max_age_seconds=86400, downloader=None, now=None):
+        captured['max_age_seconds'] = max_age_seconds
+        downloader(tmp_path, 'sets.csv.gz')
+        return None
+
+    monkeypatch.setattr(runner_module.urllib.request, 'urlopen', fake_urlopen)
+    monkeypatch.setattr(runner_module, 'ensure_catalog', fake_ensure)
+    runner = RoleRunner(app_cfg, [], ['reviewer'], poll_seconds=0.05)
+    runner._catalog_for()
+    assert captured['max_age_seconds'] == 120
+    assert seen == {'url': 'https://catalog.example/downloads/sets.csv.gz', 'timeout': 15}
+
+
 def test_role_runner_starts_and_stops_reviewer_and_notifier(tmp_path):
     app, watchers = _config(tmp_path)
     from offer_watcher.config import load_config

@@ -100,7 +100,7 @@ def ensure_migrated_sqlite(path):
 
 def ingest_olx_saved_html(html_path, database, watcher_id, now=None,
                           max_price: Decimal = DEFAULT_MAX_PRICE, *,
-                          catalog=None, catalog_dir=None):
+                          catalog=None, catalog_dir=None, domain=None):
     if catalog is not None and catalog_dir is not None:
         raise ValueError('Supply either catalog or catalog_dir, not both')
     if catalog_dir is not None:
@@ -125,6 +125,7 @@ def ingest_olx_saved_html(html_path, database, watcher_id, now=None,
             skipped_invalid_link=parsed.skipped_invalid_link,
             skipped_malformed=parsed.skipped_malformed,
             catalog=catalog,
+            domain=domain,
         )
     finally:
         repository.engine.dispose()

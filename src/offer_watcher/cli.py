@@ -199,6 +199,8 @@ def main(argv=None):
             cmd.add_argument("html", type=Path)
             _add_db_guard_args(cmd)
             cmd.add_argument("--watcher-id", default="lego-vintage")
+            cmd.add_argument("--app", type=Path, default=Path("configs/app.yaml"))
+            cmd.add_argument("--watchers", type=Path, default=Path("configs/watchers"))
             cmd.add_argument("--now", default=None, help="timezone-aware ISO-8601 timestamp for deterministic review")
             cmd.add_argument("--catalog", type=Path, default=None,
                              help="optional directory containing local sets.csv.gz and themes.csv.gz")
@@ -314,10 +316,22 @@ def main(argv=None):
             repository.engine.dispose()
     if args.command == "ingest-olx-html":
         from sqlalchemy.exc import SQLAlchemyError
+        from .domains import get_domain
         from .offline import ingest_olx_saved_html
         try:
+            domain = None
+            if args.app.is_file() and args.watchers.is_dir():
+                loaded_config = _load_config_or_fail(args)
+                if loaded_config is None:
+                    return 1
+                _, watchers = loaded_config
+                watcher = next((item for item in watchers if item.id == args.watcher_id), None)
+                if watcher is None:
+                    raise ValueError(f'Watcher {args.watcher_id!r} is not configured')
+                domain = get_domain(watcher)
             parsed, summary = ingest_olx_saved_html(
-                args.html, args.database, args.watcher_id, args.now, catalog_dir=args.catalog)
+                args.html, args.database, args.watcher_id, args.now,
+                catalog_dir=args.catalog, domain=domain)
         except (ValueError, OSError, SQLAlchemyError) as exc:
             print(f"Offline ingestion failed: {exc}", file=sys.stderr)
             return 1
@@ -420,7 +434,8 @@ def main(argv=None):
             try:
                 result = run_tick(
                     repository, watcher, args.platform, now=now, transport=transport,
-                    catalog=catalog, fx=fx_table, force=args.force, domain=domain)
+                    catalog=catalog, fx=fx_table, force=args.force, domain=domain,
+                    max_rate_age_days=app.fx.max_age_days)
             finally:
                 repository.engine.dispose()
         except (ValueError, OSError, SQLAlchemyError) as exc:

@@ -460,6 +460,85 @@ def test_vinted_detail_uses_source_dated_nbp_rate_and_records_evidence(tmp_path)
         repo.engine.dispose()
 
 
+def test_vinted_detail_uses_configured_catalog_policy(tmp_path):
+    url = migrate(tmp_path / 'scratch.db')
+    repo = Repository(url)
+    transport = FixtureTransport({
+        vinted_search_url('vintage lego'): {
+            'status': 200, 'body_file': str(FIXTURES / 'vinted_catalog_synthetic.html')},
+        vinted_item_url('111'): {
+            'status': 200,
+            'body': vinted_detail_page('111', price='50', currency='PLN'),
+        },
+    })
+    from offer_watcher.catalog import load_catalog_dir
+    from offer_watcher.domains import get_domain
+    catalog = load_catalog_dir(ROOT / 'tests/fixtures/rebrickable')
+    watcher = configure('vinted', max_detail_fetches=1, rules={
+        'params': {'min_year': 2000, 'max_year': 2002, 'excluded_themes': []}})
+    domain = get_domain(watcher, catalog)
+    try:
+        result = run_tick(repo, watcher, 'vinted', now=NOW, transport=transport,
+                          catalog=catalog, force=True, domain=domain)
+        assert result.summary['details_rejected'] == 1
+        offers, _, _ = snapshot(url)
+        offer = offers['111']
+        assert offer.review_status == 'rejected'
+        assert '2000-2002' in offer.reason
+    finally:
+        repo.engine.dispose()
+
+
+def test_platform_price_buffer_extends_asking_cap(tmp_path):
+    url = migrate(tmp_path / 'scratch.db')
+    repo = Repository(url)
+    watcher = configure('olx')
+    platform_cfg = watcher.platforms['olx'].model_copy(update={'price_buffer_pln': 10})
+    watcher = watcher.model_copy(update={
+        'max_price_pln': 50,
+        'platforms': {**watcher.platforms, 'olx': platform_cfg},
+    })
+    transport = FixtureTransport({
+        olx_search_url('vintage lego'): {
+            'status': 200, 'body_file': str(FIXTURES / 'olx_saved.html')},
+    })
+    try:
+        result = run_tick(repo, watcher, 'olx', now=NOW, transport=transport, force=True)
+        offers, _, _ = snapshot(url)
+        assert result.status == 'ok'
+        assert offers['101'].price_pln == Decimal('60')
+        assert offers['105'].review_status == 'rejected'  # 60.01 > 50 + 10
+    finally:
+        repo.engine.dispose()
+
+
+def test_vinted_detail_max_rate_age_comes_from_config(tmp_path):
+    def run(db_name, limit):
+        url = migrate(tmp_path / db_name)
+        repo = Repository(url)
+        transport = FixtureTransport({
+            vinted_search_url('vintage lego'): {
+                'status': 200, 'body_file': str(FIXTURES / 'vinted_catalog_synthetic.html')},
+            vinted_item_url('111'): {
+                'status': 200,
+                'body': vinted_detail_page('111', price='10', currency='EUR'),
+            },
+        })
+        table = NbpTable.from_mapping({'effective_date': '2026-01-13', 'table': 'A',
+                                       'rates': {'EUR': '4.4513'}})
+        try:
+            return run_tick(repo, configure('vinted', max_detail_fetches=1), 'vinted',
+                            now=NOW, transport=transport, fx=table, force=True,
+                            max_rate_age_days=limit).summary
+        finally:
+            repo.engine.dispose()
+
+    stale = run('stale.db', 1)
+    assert stale['details_deferred'] == 1 and stale['details_pending_review'] == 0
+    allowed = run('allowed.db', 2)
+    assert allowed['details_pending_review'] == 1 and allowed['details_deferred'] == 0
+
+
 def test_vinted_missing_fx_rate_stays_needs_detail_and_defers(tmp_path):
     url = migrate(tmp_path / 'scratch.db')
     repo = Repository(url)

@@ -49,6 +49,20 @@ class DomainPlugin(Protocol):
     def enrich_notification(self, offer) -> dict: ...
 
 
+def keyword_decision(title, allow_keywords=(), block_keywords=()) -> CardDecision | None:
+    """Apply configured case-insensitive title keyword rules."""
+    text = title or ''
+    lowered = text.casefold()
+    for token in block_keywords:
+        token = str(token or '').strip()
+        if token and token.casefold() in lowered:
+            return CardDecision('rejected', f'blocked keyword: {token}')
+    allow = [str(token).strip() for token in allow_keywords if str(token or '').strip()]
+    if allow and not any(token.casefold() in lowered for token in allow):
+        return CardDecision('rejected', 'no allowed keyword in title')
+    return None
+
+
 class BaseDomain:
     name = 'generic'
 

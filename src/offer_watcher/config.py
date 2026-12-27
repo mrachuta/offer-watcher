@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ConfigError(Exception):
@@ -46,11 +46,18 @@ class FxConfig(StrictModel):
     file: str | None = None
 
 
+class CatalogConfig(StrictModel):
+    url: str = "https://cdn.rebrickable.com/media/downloads/"
+    max_age_seconds: int = Field(default=86400, ge=60, le=2592000)
+    timeout_seconds: float = Field(default=60, gt=0, le=300)
+
+
 class AppConfig(StrictModel):
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     litellm: LiteLLMConfig = Field(default_factory=LiteLLMConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     fx: FxConfig = Field(default_factory=FxConfig)
+    catalog: CatalogConfig = Field(default_factory=CatalogConfig)
     data_dir: str = "data"
     # Legacy single-key form kept for existing deployments and tests.
     database_url: str | None = None
@@ -154,13 +161,74 @@ class SlackConfig(StrictModel):
     channel: str
 
 
+class GenericParams(StrictModel):
+    """Typed ``rules.params`` for a generic watcher."""
+    allow_keywords: list[str] = Field(default_factory=list)
+    block_keywords: list[str] = Field(default_factory=list)
+    allow_regex: list[str] = Field(default_factory=list)
+    block_regex: list[str] = Field(default_factory=list)
+    min_confidence: float = Field(default=0.5, ge=0, le=1)
+    triage_prompt: str = ""
+    review_prompt: str = ""
+
+    @field_validator('allow_regex', 'block_regex')
+    @classmethod
+    def _validate_regex(cls, value):
+        for pattern in value:
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError('regex patterns must be non-empty strings')
+            try:
+                re.compile(pattern, re.I)
+            except re.error as exc:
+                raise ValueError(f'invalid regex pattern: {exc}') from None
+        return value
+
+
+class LegoVintageParams(StrictModel):
+    """Typed ``rules.params`` for the LEGO vintage domain.
+
+    Policy values (year window and excluded themes) live in watcher YAML so a
+    new excluded theme never requires rebuilding the application.
+    """
+    region: str = "pan_eu"
+    min_year: int = Field(default=1994, ge=1950, le=2100)
+    max_year: int = Field(default=2002, ge=1950, le=2100)
+    excluded_themes: list[str] = Field(default_factory=list)
+    unconfirmed_min_confidence: float = Field(default=0.9, ge=0, le=1)
+    apparel_brands: list[str] = Field(default_factory=lambda: [
+        'nike', 'adidas', 'puma', 'reebok', 'zara', 'h&m', 'reserved', 'cropp',
+        'house', 'mohito', 'bershka', 'pull&bear', 'stradivarius', 'sinsay',
+    ])
+    suspicious_title_tokens: list[str] = Field(default_factory=lambda: [
+        'pudełk', 'pudelk', 'instrukcj', 'manual', 'uszkodz', 'brak', 'część', 'czesci',
+        'części', 'podrób', 'podrob', 'replica', 'kopia', 'niekomplet',
+    ])
+
+    @field_validator('excluded_themes', 'apparel_brands', 'suspicious_title_tokens')
+    @classmethod
+    def _validate_excluded_themes(cls, value):
+        names = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError('list entries must be non-empty strings')
+            names.append(item.strip())
+        return names
+
+    @model_validator(mode='after')
+    def _validate_bounds(self):
+        if self.min_year > self.max_year:
+            raise ValueError('min_year/max_year bounds are invalid')
+        return self
+
+
 class WatcherConfig(StrictModel):
     id: str = Field(min_length=1)
     enabled: bool = False
     domain: str = 'lego_vintage'
-    currency: str = 'PLN'
+    currency: Literal['PLN'] = 'PLN'
     max_price_pln: float | None = Field(default=None, ge=0)
     max_age_hours: int | None = Field(default=None, ge=1, le=168)
+    # Retained for compatibility with previously shipped watcher YAML; currently unused.
     tier2_max_age_hours: int | None = Field(default=None, ge=1, le=168)
     repost_dedupe: bool = False
     platforms: dict[str, PlatformConfig] = Field(min_length=1)
@@ -168,6 +236,7 @@ class WatcherConfig(StrictModel):
     ai: AIConfig = Field(default_factory=AIConfig)
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
     slack: SlackConfig | None = None
+    # Retained for compatibility; app.yaml data_dir is used for watcher caches.
     data_dir: str | None = None
 
     @model_validator(mode="after")
@@ -182,16 +251,41 @@ class WatcherConfig(StrictModel):
 
     @model_validator(mode="after")
     def _validate_domain_params(self):
-        params = self.rules.params or {}
-        if 'min_year' in params or 'max_year' in params:
-            try:
-                low = int(params.get('min_year', 1950))
-                high = int(params.get('max_year', 2100))
-            except (TypeError, ValueError):
-                raise ValueError('min_year/max_year must be integers') from None
-            if not (1950 <= low <= high <= 2100):
-                raise ValueError('min_year/max_year bounds are invalid')
+        if self.domain == 'lego_vintage':
+            self.lego_params()
+        elif self.domain == 'generic':
+            self.generic_params()
         return self
+
+    @model_validator(mode="after")
+    def _validate_platforms(self):
+        known = {'olx', 'vinted'}
+        unknown = set(self.platforms) - known
+        if unknown:
+            raise ValueError(f"unknown platform(s): {', '.join(sorted(unknown))}")
+        vinted_only = {
+            'max_detail_fetches', 'detail_interval_seconds', 'detail_retry_delay_seconds',
+            'detail_retry_after_default_seconds', 'transport',
+        }
+        olx = self.platforms.get('olx')
+        if olx is not None:
+            unsupported = vinted_only & set(olx.model_fields_set)
+            if unsupported:
+                raise ValueError(
+                    f"platform olx does not support: {', '.join(sorted(unsupported))}")
+        return self
+
+    @property
+    def keyword_rules(self):
+        """Effective case-insensitive title keyword allow/block lists from rules."""
+        allow = [*self.rules.include, *self.rules.keywords]
+        return allow, list(self.rules.exclude)
+
+    def lego_params(self) -> LegoVintageParams:
+        return LegoVintageParams.model_validate(self.rules.params or {})
+
+    def generic_params(self) -> GenericParams:
+        return GenericParams.model_validate(self.rules.params or {})
 
     def price_cap(self):
         """Inclusive PLN cap: max_price_pln, else rules.max_price, else 60."""

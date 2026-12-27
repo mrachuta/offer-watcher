@@ -744,6 +744,26 @@ def test_catalog_img_url_propagates_to_enrichment_and_metadata():
         'https://cdn.rebrickable.com/media/sets/6000-1/1.jpg')
 
 
+def test_lego_apparel_and_suspicious_title_lists_come_from_config():
+    watcher = WatcherConfig.model_validate({
+        'id': 'w', 'domain': 'lego_vintage',
+        'platforms': {'olx': {'interval_seconds': 60, 'queries': ['x']}},
+        'rules': {'params': {'apparel_brands': ['custombrand'],
+                             'suspicious_title_tokens': ['customtoken']}},
+    })
+    domain = get_domain(watcher)
+    vinted = type('L', (), {
+        'platform': 'vinted', 'title': 'Custombrand LEGO 1001', 'listing_id': '1',
+        'listing_url': 'https://www.vinted.pl/items/1', 'price': None,
+        'posted_at': None, 'refreshed_at': None, 'image_urls': (), 'description': '',
+    })()
+    rejected = domain.prefilter_card(vinted, NOW)
+    assert rejected.verdict == 'rejected' and rejected.reason == 'apparel brand listing outside domain'
+    offer = type('O', (), {'title': 'LEGO 1001 customtoken', 'description': 'dlugi opis ponizej progu',
+                           'domain_metadata_json': None})()
+    assert domain.needs_vision(offer) is True
+
+
 def test_unconfirmed_catalogue_requires_high_confidence_and_modern_prompt_guards(tmp_path):
     from offer_watcher.domains.base import ReviewVerdict
     watcher = watcher_config(tmp_path)

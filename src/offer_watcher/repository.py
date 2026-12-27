@@ -1,5 +1,7 @@
 """Durable ingestion and fenced review work; never delivers notifications."""
 import json
+import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -106,10 +108,23 @@ class Repository:
             @event.listens_for(self.engine, 'connect')
             def configure_sqlite(dbapi, _):
                 cursor = dbapi.cursor()
-                cursor.execute('PRAGMA foreign_keys=ON')
-                cursor.execute('PRAGMA journal_mode=WAL')
+                # Set the busy timeout before any PRAGMA that may take a schema lock.
                 cursor.execute('PRAGMA busy_timeout=15000')
-                cursor.close()
+                cursor.execute('PRAGMA foreign_keys=ON')
+                try:
+                    # Switching the journal mode takes an exclusive lock and does not
+                    # always honor busy_timeout; retry briefly when another connection
+                    # is initializing the same SQLite file concurrently.
+                    for attempt in range(40):
+                        try:
+                            cursor.execute('PRAGMA journal_mode=WAL')
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if 'locked' not in str(exc).lower() or attempt == 39:
+                                raise
+                            time.sleep(0.05)
+                finally:
+                    cursor.close()
 
     def ingest(self, observation: Observation):
         if not all(isinstance(v, str) and v.strip() for v in (observation.watcher_id, observation.platform, observation.listing_id, observation.reason)) or observation.verdict not in VERDICTS:

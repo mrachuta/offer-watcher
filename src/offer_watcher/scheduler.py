@@ -8,10 +8,10 @@ from pathlib import Path
 import threading
 import time
 
-from .config import PlatformConfig, RulesConfig, WatcherConfig
+from .config import PlatformConfig, WatcherConfig
+from .fx import DEFAULT_MAX_RATE_AGE_DAYS
 from .ingestion import ingest_listings, ingest_vinted_cards
 from .olx import OlxHttpAdapter
-from .prefilter import DEFAULT_MAX_PRICE
 from .repository import Repository, StaleClaim
 from .state import RuntimeStore, TickLockLost
 from .transports import (
@@ -108,18 +108,6 @@ def _aware(now):
     return now.astimezone(timezone.utc)
 
 
-def _max_price(rules: RulesConfig) -> Decimal:
-    if rules.max_price is None:
-        return DEFAULT_MAX_PRICE
-    try:
-        value = Decimal(str(rules.max_price))
-    except Exception:
-        raise ValueError('max_price must be a finite non-negative number') from None
-    if not value.is_finite() or value < 0:
-        raise ValueError('max_price must be a finite non-negative number')
-    return value
-
-
 def _base_summary(watcher: WatcherConfig, platform_cfg: PlatformConfig, platform: str) -> dict:
     return {
         'watcher_id': watcher.id,
@@ -189,10 +177,20 @@ def _hold(store, watcher_id, platform, exc, now, *, phase, summary, guard):
     return payload
 
 
+def _price_cap(watcher, platform_cfg) -> Decimal:
+    buffer = Decimal(str(getattr(platform_cfg, 'price_buffer_pln', 0) or 0))
+    return watcher.price_cap() + buffer
+
+
 def _collect_olx(adapter, watcher, platform_cfg, now, summary, guard):
     listings = []
+    pause = float(getattr(platform_cfg, 'search_interval_seconds', 0) or 0)
+    position = 0
     for query in platform_cfg.queries:
         for page in range(1, platform_cfg.max_search_pages + 1):
+            if position and pause > 0:
+                time.sleep(pause)
+            position += 1
             guard.renew()
             parsed = adapter.fetch_search(query, page, now=now)
             summary['searched'] += 1
@@ -224,7 +222,7 @@ def _collect_vinted(adapter, watcher, platform_cfg, now, summary, guard):
     return listings
 
 
-def _run_olx(repository, store, watcher, platform_cfg, rules, adapter, now, catalog, summary, guard,
+def _run_olx(repository, store, watcher, platform_cfg, adapter, now, catalog, summary, guard,
              domain=None):
     try:
         listings = _collect_olx(adapter, watcher, platform_cfg, now, summary, guard)
@@ -243,13 +241,13 @@ def _run_olx(repository, store, watcher, platform_cfg, rules, adapter, now, cata
         return 'failed'
     guard.renew()
     ingested = ingest_listings(
-        repository, listings, watcher.id, now, _max_price(rules),
+        repository, listings, watcher.id, now, _price_cap(watcher, platform_cfg),
         skipped_invalid_id=summary['skipped_invalid_id'],
         skipped_invalid_link=summary['skipped_invalid_link'],
         skipped_malformed=summary['skipped_malformed'],
         catalog=catalog,
-        day_hours=rules.day_freshness_hours,
-        night_hours=rules.night_freshness_hours,
+        day_hours=watcher.day_window_hours(),
+        night_hours=watcher.night_window_hours(),
         domain=domain,
     )
     summary['queued'] = ingested.queued
@@ -267,8 +265,8 @@ def _safe_release(repository, claim) -> bool:
         return False
 
 
-def _run_vinted(repository, store, watcher, platform_cfg, rules, adapter, now, catalog,
-                fx, summary, guard, domain=None):
+def _run_vinted(repository, store, watcher, platform_cfg, adapter, now, catalog,
+                fx, summary, guard, domain=None, max_rate_age_days=None):
     """Open one Chromium context per scrape cycle and always close it afterwards."""
     opener = getattr(adapter, 'open_cycle', None)
     closer = getattr(adapter, 'close_cycle', None)
@@ -279,8 +277,9 @@ def _run_vinted(repository, store, watcher, platform_cfg, rules, adapter, now, c
             _set_failure(summary, exc)
             return 'failed'
     try:
-        return _run_vinted_body(repository, store, watcher, platform_cfg, rules, adapter, now,
-                                catalog, fx, summary, guard, domain=domain)
+        return _run_vinted_body(repository, store, watcher, platform_cfg, adapter, now,
+                                catalog, fx, summary, guard, domain=domain,
+                                max_rate_age_days=max_rate_age_days)
     finally:
         if callable(closer):
             try:
@@ -289,8 +288,8 @@ def _run_vinted(repository, store, watcher, platform_cfg, rules, adapter, now, c
                 pass
 
 
-def _run_vinted_body(repository, store, watcher, platform_cfg, rules, adapter, now, catalog,
-                     fx, summary, guard, domain=None):
+def _run_vinted_body(repository, store, watcher, platform_cfg, adapter, now, catalog,
+                     fx, summary, guard, domain=None, max_rate_age_days=None):
     try:
         listings = _collect_vinted(adapter, watcher, platform_cfg, now, summary, guard)
     except BlockedError as exc:
@@ -379,11 +378,16 @@ def _run_vinted_body(repository, store, watcher, platform_cfg, rules, adapter, n
                 continue
             summary['details_fetched'] += 1
             try:
+                detail_catalog = catalog
+                resolver = getattr(domain, 'catalog_view', None)
+                if callable(resolver):
+                    detail_catalog = resolver(catalog)
                 result = complete_vinted_detail(
-                    repository, claim, response.body, now, _max_price(rules),
-                    catalog=catalog, fx=fx,
-                    day_hours=rules.day_freshness_hours,
-                    night_hours=rules.night_freshness_hours,
+                    repository, claim, response.body, now, _price_cap(watcher, platform_cfg),
+                    catalog=detail_catalog, fx=fx,
+                    max_rate_age_days=max_rate_age_days or DEFAULT_MAX_RATE_AGE_DAYS,
+                    day_hours=watcher.day_window_hours(),
+                    night_hours=watcher.night_window_hours(),
                     retry_after_seconds=platform_cfg.detail_retry_delay_seconds,
                     raise_interstitial=True,
                 )
@@ -419,7 +423,7 @@ def _default_lock_ttl(platform_cfg):
 def run_tick(repository: Repository, watcher: WatcherConfig, platform: str, *, now: datetime,
              adapter=None, transport=None, catalog=None, fx=None, owner='scheduler',
              force=False, tick_lock_seconds: int | None = None, domain=None,
-             data_dir=None) -> TickResult:
+             data_dir=None, max_rate_age_days=None) -> TickResult:
     """Run one bounded tick for one configured platform.
 
     The tick lock is renewed by a background heartbeat while work is in flight,
@@ -484,11 +488,12 @@ def run_tick(repository: Repository, watcher: WatcherConfig, platform: str, *, n
                     adapter = build_platform_adapter(platform, platform_cfg, transport=transport,
                                                      data_dir=adapter_data)
                 if platform == 'olx':
-                    status = _run_olx(repository, store, watcher, platform_cfg, watcher.rules,
+                    status = _run_olx(repository, store, watcher, platform_cfg,
                                       adapter, now, catalog, summary, guard, domain=domain)
                 else:
-                    status = _run_vinted(repository, store, watcher, platform_cfg, watcher.rules,
-                                         adapter, now, catalog, fx, summary, guard, domain=domain)
+                    status = _run_vinted(repository, store, watcher, platform_cfg,
+                                         adapter, now, catalog, fx, summary, guard, domain=domain,
+                                         max_rate_age_days=max_rate_age_days)
                 store.finish_tick(
                     watcher.id, platform, now, now, status, summary,
                     now + timedelta(seconds=platform_cfg.interval_seconds),

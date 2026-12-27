@@ -8,24 +8,38 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-VINTAGE_START = 1994
-VINTAGE_END = 2002
-EXCLUDED_THEME_NAMES = frozenset(('technic', 'duplo'))
 CATALOG_FILES = {'sets': 'sets.csv.gz', 'themes': 'themes.csv.gz'}
 _REQUIRED_COLUMNS = {
     'sets': frozenset(('set_num', 'name', 'year', 'theme_id')),
     'themes': frozenset(('id', 'name', 'parent_id')),
 }
 
+
+@dataclass(frozen=True)
+class CatalogPolicy:
+    """Per-watcher vintage policy supplied from configuration."""
+    min_year: int = 1994
+    max_year: int = 2002
+    excluded_themes: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.min_year > self.max_year:
+            raise ValueError('min_year/max_year bounds are invalid')
+        object.__setattr__(self, 'excluded_themes',
+                           tuple(str(name).strip() for name in self.excluded_themes
+                                 if str(name).strip()))
+
+    def excluded_theme_names(self):
+        return frozenset(name.casefold() for name in self.excluded_themes)
+
 _THEME_WORDS = (r'system|city|space|adventure(?:rs|s)?|ninja|castle|pirates?|classic|'
                 r'rock\s+raiders?|insectoids|star\s+wars|rescue|res[- ]?q|divers|western|'
-                r'aquazone|aquanauts|friends|town|time\s+cruisers?|technic|duplo|jack\s+stone')
+                r'aquazone|aquanauts|friends|town|time\s+cruisers?')
 _NUMBER = re.compile(r'(?<![\w-])(\d{3,8}(?:-\d+)?)(?![\w-])')
 _ANCHOR = re.compile(
     r'\b(?:lego(?:[\s:–-]+(?:' + _THEME_WORDS + r'))*|zestaw\w*|set|nr|numer)[\s.:#–-]*$')
 _LEADING = re.compile(r'\s+lego\b')
 _CONTINUATION = re.compile(r'\s*(?:[,/+&]|\bi\b|\boraz\b|\bor\b)\s*')
-_TECHNIC_DUPLO_AHEAD = re.compile(r'\b(?:technic|duplo)[\s.:#–-]*$')
 _NON_SET_AFTER = re.compile(
     r'^\s*(?:zł|zl|pln|usd|eur|€|\$|pcs\b|szt\b|szt\.|element\w*|klock\w*|'
     r'częś\w*|czesci\w*|czesc\w*|part\w*|rok\w*\b|r\.)')
@@ -160,7 +174,7 @@ def _field(row, name, label):
     return value.strip()
 
 
-def _theme_rows(rows):
+def _theme_graph(rows):
     themes = {}
     for row in rows:
         theme_id = _field(row, 'id', 'themes')
@@ -181,20 +195,35 @@ def _theme_rows(rows):
             if parent_key not in themes:
                 raise ValueError(f'Invalid catalog themes CSV: missing parent {theme.parent_id!r}')
             parent_keys[key] = parent_key
-    # Reject cycles and compute whether each theme has Technic/DUPLO anywhere in its ancestry.
+    for key in themes:
+        node, trail = key, set()
+        while node is not None:
+            if node in trail:
+                raise ValueError('Invalid catalog themes CSV: theme ancestry cycle')
+            trail.add(node)
+            node = parent_keys.get(node)
+    return themes, parent_keys
+
+
+def _excluded_map(themes, parent_keys, names):
+    excluded_names = frozenset(name.casefold() for name in names)
     excluded = {}
     for key in themes:
         node, trail = key, []
         while node is not None and node not in excluded:
-            if node in trail:
-                raise ValueError('Invalid catalog themes CSV: theme ancestry cycle')
             trail.append(node)
             node = parent_keys.get(node)
         result = bool(node and excluded[node])
         for visited in reversed(trail):
-            result = result or themes[visited].name.casefold() in EXCLUDED_THEME_NAMES
+            result = result or themes[visited].name.casefold() in excluded_names
             excluded[visited] = result
-    return themes, excluded
+    return excluded
+
+
+def _theme_rows(rows):
+    """Compatibility helper: parsed themes and an exclusion map with no policy."""
+    themes, parent_keys = _theme_graph(rows)
+    return themes, _excluded_map(themes, parent_keys, ())
 
 
 def _set_rows(rows, themes):
@@ -224,19 +253,27 @@ def _set_rows(rows, themes):
 
 
 class Catalog:
-    """All-years set index with policy checks for 1994-2002 non-Technic/DUPLO sets."""
+    """All-years set index with a configurable vintage policy."""
 
-    def __init__(self, sets, themes):
+    def __init__(self, sets, themes, policy=None):
         theme_rows = [ThemeRecord(str(t.id), str(t.name), t.parent_id) for t in themes]
         set_rows = list(sets)
-        themes_by_id, excluded = _theme_rows([
+        themes_by_id, parent_keys = _theme_graph([
             {'id': t.id, 'name': t.name, 'parent_id': t.parent_id or ''} for t in theme_rows])
-        self.themes = themes_by_id
-        self._excluded_themes = excluded
-        self.sets = _set_rows([{
+        sets = _set_rows([{
             'set_num': s.set_num, 'name': s.name, 'year': str(s.year), 'theme_id': s.theme_id,
             'img_url': getattr(s, 'img_url', ''),
-        } for s in set_rows], self.themes)
+        } for s in set_rows], themes_by_id)
+        self._setup(themes_by_id, parent_keys, sets, policy)
+
+    def _setup(self, themes_by_id, parent_keys, sets, policy):
+        self.policy = policy or CatalogPolicy()
+        self.themes = themes_by_id
+        self._theme_parent_keys = parent_keys
+        self._excluded_themes = _excluded_map(
+            self.themes, self._theme_parent_keys, self.policy.excluded_themes)
+        self._anchor_re = self._build_anchor_re()
+        self.sets = sets
         self.by_num = defaultdict(list)
         self.by_name = defaultdict(list)
         for row in self.sets:
@@ -244,11 +281,54 @@ class Catalog:
             if len(row.name.strip()) >= 5:
                 self.by_name[row.name.casefold()].append(row)
 
+    def _build_anchor_re(self):
+        names = set()
+        for theme in self.themes.values():
+            phrase = ' '.join(str(theme.name).casefold().split())
+            if phrase:
+                names.add(phrase)
+        for name in self.policy.excluded_themes:
+            phrase = ' '.join(str(name).casefold().split())
+            if phrase:
+                names.add(phrase)
+        parts = [r'\s+'.join(re.escape(word) for word in phrase.split())
+                 for phrase in sorted(names, key=lambda value: (-len(value), value))]
+        themes = _THEME_WORDS + ('|' + '|'.join(parts) if parts else '')
+        return re.compile(
+            r'\b(?:lego(?:[\s:–-]+(?:' + themes + r'))*|zestaw\w*|set|nr|numer)[\s.:#–-]*$')
+
+    def with_policy(self, policy):
+        """Return a lightweight view of this catalog evaluated under ``policy``."""
+        if not isinstance(policy, CatalogPolicy):
+            raise ValueError('policy must be a CatalogPolicy')
+        if policy == self.policy:
+            return self
+        view = object.__new__(type(self))
+        view.policy = policy
+        view.themes = self.themes
+        view._theme_parent_keys = self._theme_parent_keys
+        view._excluded_themes = _excluded_map(
+            self.themes, self._theme_parent_keys, policy.excluded_themes)
+        view._anchor_re = view._build_anchor_re()
+        view.sets = self.sets
+        view.by_num = self.by_num
+        view.by_name = self.by_name
+        return view
+
     def _excluded(self, row):
         return self._excluded_themes.get(row.theme_id.casefold(), True)
 
     def _eligible_row(self, row):
-        return VINTAGE_START <= row.year <= VINTAGE_END and not self._excluded(row)
+        return (self.policy.min_year <= row.year <= self.policy.max_year
+                and not self._excluded(row))
+
+    def _context_excluded(self, text):
+        lowered = (text or '').casefold()
+        for name in self.policy.excluded_themes:
+            words = [re.escape(part) for part in name.casefold().split()]
+            if words and re.search(r'\b' + r'\s+'.join(words) + r'[\s.:#–-]*$', lowered):
+                return True
+        return False
 
     def _row_for_token(self, token, text):
         base = token.split('-', 1)[0]
@@ -284,7 +364,8 @@ class Catalog:
             base = match.group(1).split('-', 1)[0]
             if base not in self.by_num:
                 continue
-            anchored = bool(_ANCHOR.search(before))
+            context_excluded = self._context_excluded(before)
+            anchored = bool(self._anchor_re.search(before)) or context_excluded
             leading = not before.strip() and bool(_LEADING.match(after))
             listed = previous is not None and bool(_CONTINUATION.fullmatch(text[previous:match.start()]))
             if not (anchored or leading or listed):
@@ -292,7 +373,7 @@ class Catalog:
             previous = match.end()
             result, value = self._row_for_token(match.group(1), text)
             if result == 'matched' and isinstance(value, SetRecord):
-                candidates[value.set_num] = (value, bool(_TECHNIC_DUPLO_AHEAD.search(before)))
+                candidates[value.set_num] = (value, context_excluded)
             elif result == 'ambiguous' and isinstance(value, str):
                 ambiguous.add(value)
 
@@ -320,7 +401,7 @@ class Catalog:
                     fallback[value.set_num] = value
             if len(fallback) == 1:
                 value = next(iter(fallback.values()))
-                candidates[value.set_num] = (value, bool(_TECHNIC_DUPLO_AHEAD.search(text)))
+                candidates[value.set_num] = (value, self._context_excluded(text))
 
         if accessory_only:
             if len(candidates) <= 1 and not ambiguous:
@@ -351,36 +432,29 @@ class Catalog:
             for row, context_excluded in candidates.values():
                 if context_excluded or self._excluded(row):
                     reasons.add('excluded_theme')
-                if not VINTAGE_START <= row.year <= VINTAGE_END:
+                if not self.policy.min_year <= row.year <= self.policy.max_year:
                     reasons.add('year')
             return CatalogDecision('rejected', tuple(sorted(candidates)), tuple(sorted(reasons)))
         return CatalogDecision('missing')
 
     @classmethod
-    def from_csv_gz(cls, sets_path, themes_path):
+    def from_csv_gz(cls, sets_path, themes_path, policy=None):
         theme_rows = _read_gz_csv(themes_path, 'themes')
         set_rows = _read_gz_csv(sets_path, 'sets')
-        themes_by_id, excluded = _theme_rows(theme_rows)
+        themes_by_id, parent_keys = _theme_graph(theme_rows)
         sets = _set_rows(set_rows, themes_by_id)
         catalog = cls.__new__(cls)
-        catalog.themes = themes_by_id
-        catalog._excluded_themes = excluded
-        catalog.sets = sets
-        catalog.by_num = defaultdict(list)
-        catalog.by_name = defaultdict(list)
-        for row in sets:
-            catalog.by_num[row.set_num.split('-', 1)[0].casefold()].append(row)
-            if len(row.name.strip()) >= 5:
-                catalog.by_name[row.name.casefold()].append(row)
+        catalog._setup(themes_by_id, parent_keys, sets, policy)
         return catalog
 
 
-def load_catalog(sets_path, themes_path):
-    return Catalog.from_csv_gz(sets_path, themes_path)
+def load_catalog(sets_path, themes_path, policy=None):
+    return Catalog.from_csv_gz(sets_path, themes_path, policy=policy)
 
 
-def load_catalog_dir(directory):
+def load_catalog_dir(directory, policy=None):
     directory = Path(directory)
     if not directory.is_dir():
         raise ValueError(f'Catalog path is not a directory: {directory}')
-    return load_catalog(directory / CATALOG_FILES['sets'], directory / CATALOG_FILES['themes'])
+    return load_catalog(directory / CATALOG_FILES['sets'],
+                        directory / CATALOG_FILES['themes'], policy=policy)

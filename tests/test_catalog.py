@@ -12,14 +12,16 @@ from alembic.config import Config
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
-from offer_watcher.catalog import load_catalog, load_catalog_dir
+from offer_watcher.catalog import CatalogPolicy, load_catalog, load_catalog_dir
 from offer_watcher.listings import ListingPrice, NormalizedListing
 from offer_watcher.models import Offer, OfferEvent
 from offer_watcher.prefilter import prefilter
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG_DIR = ROOT / 'tests' / 'fixtures' / 'rebrickable'
-CATALOG = load_catalog_dir(CATALOG_DIR)
+CATALOG = load_catalog_dir(CATALOG_DIR).with_policy(CatalogPolicy(
+    min_year=1994, max_year=2002,
+    excluded_themes=('Technic', 'DUPLO', 'Alpha Team', 'Jack Stone')))
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=ZoneInfo('Europe/Warsaw'))
 CLI_NOW = '2026-01-15T11:00:00Z'
 
@@ -51,8 +53,83 @@ def test_in_range_boundaries_modern_and_excluded_descendants():
     for title in ('LEGO 2001', 'LEGO 2002', 'LEGO Technic 1001', 'LEGO Duplo 1001'):
         outcome = result(title)
         assert outcome.verdict == 'rejected'
-        assert outcome.reason == 'catalog set excluded as Technic/DUPLO'
+        assert outcome.reason == 'catalog set in excluded theme'
     assert result('LEGO 1001 z częściami Technic').reason == 'prefilter passed; catalog match 1001-1'
+
+
+def test_alpha_team_and_jack_stone_themes_and_descendants_are_excluded():
+    from offer_watcher.catalog import Catalog, SetRecord, ThemeRecord
+    catalog = Catalog([
+        SetRecord('7001-1', 'Alpha Team Deep Sea Mission', 1998, '7'),
+        SetRecord('7002-1', 'Alpha Team Deep Sea Sub', 1999, '8'),
+        SetRecord('7101-1', 'Jack Stone Jet', 2001, '9'),
+        SetRecord('1001-1', 'Start Castle', 1998, '1'),
+    ], [
+        ThemeRecord('1', 'Town', ''),
+        ThemeRecord('7', 'Alpha Team', '1'),
+        ThemeRecord('8', 'Alpha Team Deep Sea', '7'),
+        ThemeRecord('9', 'Jack Stone', ''),
+    ]).with_policy(CatalogPolicy(
+        excluded_themes=('Technic', 'DUPLO', 'Alpha Team', 'Jack Stone')))
+    for title in ('LEGO 7001', 'LEGO 7002', 'LEGO 7101',
+                  'LEGO Alpha Team 7001', 'LEGO Jack Stone Jet'):
+        outcome = result(title, catalog=catalog)
+        assert outcome.verdict == 'rejected'
+        assert outcome.reason == 'catalog set in excluded theme'
+    assert result('LEGO 1001 + LEGO 7001', catalog=catalog).reason == 'prefilter passed; catalog match 1001-1'
+
+
+def test_catalog_policy_is_read_from_watcher_configuration():
+    from offer_watcher.config import WatcherConfig
+    from offer_watcher.domains import get_domain
+
+    def domain_for(params):
+        watcher = WatcherConfig.model_validate({
+            'id': 'w', 'domain': 'lego_vintage',
+            'platforms': {'olx': {'interval_seconds': 60, 'queries': ['x']}},
+            'rules': {'params': params},
+        })
+        return get_domain(watcher, load_catalog_dir(CATALOG_DIR))
+
+    raw = load_catalog_dir(CATALOG_DIR)
+    custom = domain_for({'min_year': 1994, 'max_year': 2002,
+                         'excluded_themes': ['Castle']})
+    assert custom.prefilter_card(listing('LEGO 1002'), NOW, catalog=raw).verdict == 'rejected'
+    assert custom.prefilter_card(listing('LEGO 1002'), NOW,
+                                  catalog=raw).reason == 'catalog set in excluded theme'
+    # Technic is no longer excluded because the YAML list replaced the policy.
+    assert custom.prefilter_card(listing('LEGO 2001'), NOW,
+                                  catalog=raw).reason == 'prefilter passed; catalog match 2001-1'
+
+    arbitrary = domain_for({'min_year': 1994, 'max_year': 2002,
+                            'excluded_themes': ['Gear']})
+    assert arbitrary.prefilter_card(listing('LEGO Gear 1001'), NOW,
+                                    catalog=raw).reason == 'catalog set in excluded theme'
+    # A catalog theme that is not currently excluded still anchors before a number.
+    assert custom.prefilter_card(listing('LEGO Technic 500'), NOW,
+                                  catalog=raw).reason == 'prefilter passed; catalog match 500-1'
+
+    widened = domain_for({'min_year': 2003, 'max_year': 2003, 'excluded_themes': []})
+    assert widened.prefilter_card(listing('LEGO 1004'), NOW,
+                                  catalog=raw).reason == 'prefilter passed; catalog match 1004-1'
+    assert widened.prefilter_card(listing('LEGO 1001'), NOW,
+                                  catalog=raw).reason == 'catalog set outside 2003-2003 vintage range'
+
+
+def test_generic_rules_keyword_lists_are_config_driven():
+    from offer_watcher.config import WatcherConfig
+    from offer_watcher.domains import get_domain
+    watcher = WatcherConfig.model_validate({
+        'id': 'g', 'domain': 'generic',
+        'platforms': {'olx': {'interval_seconds': 60, 'queries': ['q']}},
+        'rules': {'include': ['ksiazka'], 'exclude': ['zakazane'], 'params': {}},
+    })
+    domain = get_domain(watcher)
+    assert domain.prefilter_card(listing('ksiazka kucharska'), NOW).verdict == 'pending_review'
+    blocked = domain.prefilter_card(listing('ksiazka zakazane'), NOW)
+    assert blocked.verdict == 'rejected' and 'blocked keyword: zakazane' in blocked.reason
+    missing = domain.prefilter_card(listing('album foto'), NOW)
+    assert missing.verdict == 'rejected' and missing.reason == 'no allowed keyword in title'
 
 
 def test_ambiguous_and_mixed_listings_stay_pending_or_reject_only_all_out():
@@ -362,7 +439,7 @@ def test_cli_catalog_end_to_end_to_scratch_queue_and_malformed_fails_before_inge
     ])
     assert code == 0 and err == ''
     assert 'Parsed 8 listing(s); skipped 0 (invalid id: 0, invalid link: 0, malformed: 0).' in out
-    assert 'Queued 5 pending_review; recorded 3 rejection(s); duplicates: 0.' in out
+    assert 'Queued 6 pending_review; recorded 2 rejection(s); duplicates: 0.' in out
 
     expected = {
         '201': ('pending_review', 'prefilter passed; catalog match 1001-1'),
@@ -371,7 +448,7 @@ def test_cli_catalog_end_to_end_to_scratch_queue_and_malformed_fails_before_inge
         '204': ('pending_review', 'prefilter passed; catalog match 1001-1'),
         '205': ('pending_review', 'prefilter passed; ambiguous catalog identity'),
         '206': ('pending_review', 'prefilter passed; catalog identity not confirmed'),
-        '207': ('rejected', 'catalog set excluded as Technic/DUPLO'),
+        '207': ('pending_review', 'prefilter passed; catalog match 2001-1'),
         '208': ('rejected', 'catalog set outside 1994-2002 vintage range'),
     }
     with Session(create_engine(f'sqlite:///{db}')) as session:
