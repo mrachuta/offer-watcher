@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, insert, select
+from sqlalchemy import create_engine, insert, select, update
 from offer_watcher.models import Offer, OfferEvent
 from offer_watcher.repository import Observation, Repository, StaleClaim
 
@@ -166,6 +166,78 @@ def test_duplicate_advances_only_active_last_seen(repo):
     assert not created and result.last_seen_at > previous
     assert result.title == 'original' and result.reason == 'prefilter'
     assert result.review_status == 'needs_triage' and result.delivery_status == 'pending'
+
+
+def test_claim_prefers_unattempted_rows_over_expired_deferrals(repo):
+    expired = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    deferred = []
+    for i in range(16):
+        record, _ = repo.ingest(observation(f'deferred-{i}', verdict='needs_detail'))
+        deferred.append(record)
+    with repo.engine.begin() as conn:
+        conn.execute(Offer.__table__.update().where(Offer.id.in_([o.id for o in deferred]))
+                     .values(defer_until=expired))
+    fresh = []
+    for i in range(16):
+        record, _ = repo.ingest(observation(f'fresh-{i}', verdict='needs_detail'))
+        fresh.append(record)
+    claims = repo.claim('needs_detail', 'worker', 16, 60)
+    assert {claim.offer_id for claim in claims} == {offer.id for offer in fresh}
+
+
+def test_claim_orders_expired_deferrals_oldest_first(repo):
+    newer_deferral, _ = repo.ingest(observation('newer-deferral', verdict='needs_detail'))
+    older_deferral, _ = repo.ingest(observation('older-deferral', verdict='needs_detail'))
+    now = datetime.now(timezone.utc)
+    with repo.engine.begin() as conn:
+        conn.execute(Offer.__table__.update().where(Offer.id == newer_deferral.id)
+                     .values(defer_until=now - timedelta(seconds=30)))
+        conn.execute(Offer.__table__.update().where(Offer.id == older_deferral.id)
+                     .values(defer_until=now - timedelta(minutes=5)))
+    claims = repo.claim('needs_detail', 'worker', 1, 60)
+    assert claims and claims[0].offer_id == older_deferral.id
+
+
+def test_claim_rotates_after_retry_without_retaking_head(repo):
+    first, _ = repo.ingest(observation('first-deferred', verdict='needs_detail'))
+    second, _ = repo.ingest(observation('second-deferred', verdict='needs_detail'))
+    now = datetime.now(timezone.utc)
+    with repo.engine.begin() as conn:
+        conn.execute(Offer.__table__.update().where(Offer.id.in_([first.id, second.id]))
+                     .values(defer_until=now - timedelta(minutes=10)))
+    claim = repo.claim('needs_detail', 'worker', 1, 60)[0]
+    assert claim.offer_id == first.id
+    repo.record_detail_incomplete(claim, 'detail evidence missing', retry_after_seconds=300)
+    # Simulate the next tick after the 300 s retry delay has expired: both rows
+    # are due again, but the just-retried row has a newer deferral timestamp.
+    with repo.engine.begin() as conn:
+        conn.execute(Offer.__table__.update().where(Offer.id == first.id)
+                     .values(defer_until=now - timedelta(seconds=30)))
+        conn.execute(Offer.__table__.update().where(Offer.id == second.id)
+                     .values(defer_until=now - timedelta(minutes=5)))
+    next_claim = repo.claim('needs_detail', 'worker', 1, 60)[0]
+    assert next_claim.offer_id == second.id
+
+
+def test_retried_detail_failure_does_not_starve_fresh_rows(repo):
+    retried = []
+    for i in range(16):
+        record, _ = repo.ingest(observation(f'retried-{i}', verdict='needs_detail'))
+        retried.append(record)
+    claims = repo.claim('needs_detail', 'worker', 16, 60)
+    assert {claim.offer_id for claim in claims} == {offer.id for offer in retried}
+    for claim in claims:
+        repo.record_detail_incomplete(claim, 'detail evidence missing', retry_after_seconds=300)
+    with repo.engine.begin() as conn:
+        conn.execute(Offer.__table__.update()
+                     .where(Offer.id.in_([o.id for o in retried]))
+                     .values(defer_until=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+    fresh = []
+    for i in range(16):
+        record, _ = repo.ingest(observation(f'fresh-{i}', verdict='needs_detail'))
+        fresh.append(record)
+    next_claims = repo.claim('needs_detail', 'worker', 16, 60)
+    assert {claim.offer_id for claim in next_claims} == {offer.id for offer in fresh}
 
 
 def test_postgres_skip_locked_statement_compiles():

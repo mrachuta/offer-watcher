@@ -106,7 +106,7 @@ Limitations: this slice is intentionally narrow. Display prices are retained onl
 
 `offer_watcher.vinted_detail.parse_vinted_item_page(text, expected_listing_id)` parses saved Vinted item HTML with the standard library only. It never fetches pages, follows links, loads cookies, or reads the populated default database. Product/Offer JSON-LD (`@type` `Product`, with exactly one `Offer`) is the authoritative detail price and currency source; `price` must be a finite non-negative decimal and `priceCurrency` an explicit three-letter code (normalized to uppercase). Malformed JSON-LD, missing or ambiguous Product/Offer data, malformed price/currency, and unparseable HTML are rejected with `VintedDetailMalformedError` or `VintedDetailAmbiguousError`. Session-refresh pages raise `VintedDetailInterstitialError`. Identity is validated before acceptance: every present canonical link, `og:url`, and Product/Offer `url` must be an absolute `http(s)` URL on `vinted.pl` or `www.vinted.pl` without credentials, query, or fragment, whose `/items/<id>` path matches the exact expected listing ID (slug suffixes are allowed). Any mismatch raises `VintedDetailIdentityError`, malformed identity data raises `VintedDetailMalformedError`, and a page with no canonical identity evidence raises `VintedDetailAmbiguousError`.
 
-Explicit freshness evidence is limited to timezone-aware ISO-8601 values: a `datetime` attribute on/near `itemprop="upload_date"` (or nested `<time datetime>`), and optional Product/Offer `datePosted`/`datePublished` JSON-LD fields. Naive or malformed timestamps are rejected, conflicting explicit timestamps raise `VintedDetailAmbiguousError`, and multiple equal instants with different offsets are accepted. Relative labels such as `godziny` are never converted into timestamps or timezone guesses; when no explicit timestamp exists, `posted_at` is `None`.
+Explicit freshness evidence is limited to timezone-aware ISO-8601 values: a `datetime` attribute on/near `itemprop="upload_date"` (or nested `<time datetime>`), and optional Product/Offer `datePosted`/`datePublished` JSON-LD fields. Naive or malformed timestamps are rejected, conflicting explicit timestamps raise `VintedDetailAmbiguousError`, and multiple equal instants with different offsets are accepted. When no explicit timestamp exists, a measured relative age label from the upload-date area (for example `36 min ago`, `1 godz.`, `2 dni`, `5 days ago`) is stored as `age_label` and evaluated against the configured day/night freshness window without fabricating a timestamp. Unit-only labels such as `godziny`, calendar-only labels such as `wczoraj`, and missing labels are unverifiable and stay `needs_detail`; `posted_at` remains `None`.
 
 `offer_watcher.vinted_detail.evaluate_vinted_detail(detail, now, max_price=60, *, catalog=None)` classifies verified detail evidence. A verified PLN price above the inclusive cap is rejected; a verified explicit posting timestamp outside the Europe/Warsaw freshness window is rejected; missing or future timestamps, ambiguous evidence, and non-PLN currencies stay `needs_detail` with no FX conversion. Verified eligible candidates (price and freshness, optionally catalog prefilter) return `pending_review`. No approval, delivery, or notification transition is performed.
 
@@ -164,7 +164,7 @@ production job. Manual saved-page commands (`ingest-olx-html`,
 
 Platform config fields now wired by the tick: `queries`,
 `interval_seconds`, `max_search_pages`, `max_detail_fetches`,
-`detail_retry_delay_seconds`, `retry_after_default_seconds`,
+`detail_retry_delay_seconds`, `detail_max_attempts`, `retry_after_default_seconds`,
 `detail_retry_after_default_seconds`, `request_timeout_seconds`, and optional
 `transport`. Rules fields wired: `max_price` (default 60 PLN inclusive) and
 `day_freshness_hours` / `night_freshness_hours` (defaults 2/6 to match the
@@ -219,9 +219,14 @@ than 3 days old at verification time (Warsaw date). Converted PLN is rounded to
 catalog prefilter for non-PLN offers receives the verified converted PLN amount
 while `original_price` / `original_currency` preserve the detail price. The rate
 date is carried in the durable reason. Missing/stale/future/unknown rates
-and missing timestamps stay `needs_detail` with a retry delay; no price or
-timestamp is fabricated. Relative age labels are not accepted as freshness
-proof in this milestone; explicit timezone-aware timestamps are required.
+stay `needs_detail` with a retry delay; no price or timestamp is fabricated.
+Vinted item pages normally expose only a relative age label; measured labels
+supported by the parser are evaluated against the same day/night freshness
+window, while unit-only, calendar-only, conflicting, or missing labels remain
+`needs_detail`. Deterministic detail-evidence failures are bounded by
+`platforms.vinted.detail_max_attempts` (default 3): after that many
+`detail_incomplete` attempts the offer is terminally rejected with an explicit
+reason; FX-unavailable and future-timestamp retries remain unbounded.
 
 Migration `0004_acquisition` adds `offers.image_urls`, `offers.defer_until`
 (indexed), and `scrape_runs.summary`. Existing schemas upgrade through normal

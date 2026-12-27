@@ -83,6 +83,7 @@ class PlatformConfig(StrictModel):
     search_interval_seconds: float = Field(default=0, ge=0, le=120)
     price_buffer_pln: float = Field(default=0, ge=0)
     detail_retry_delay_seconds: int = Field(default=300, ge=0, le=86400)
+    detail_max_attempts: int = Field(default=3, ge=1, le=50)
     retry_after_default_seconds: int = Field(default=900, ge=1, le=86400)
     detail_retry_after_default_seconds: int = Field(default=3600, ge=1, le=86400)
     request_timeout_seconds: float = Field(default=30, gt=0, le=120)
@@ -265,7 +266,7 @@ class WatcherConfig(StrictModel):
             raise ValueError(f"unknown platform(s): {', '.join(sorted(unknown))}")
         vinted_only = {
             'max_detail_fetches', 'detail_interval_seconds', 'detail_retry_delay_seconds',
-            'detail_retry_after_default_seconds', 'transport',
+            'detail_max_attempts', 'detail_retry_after_default_seconds', 'transport',
         }
         olx = self.platforms.get('olx')
         if olx is not None:

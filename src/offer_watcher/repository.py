@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import uuid4
 
-from sqlalchemy import create_engine, event, exists, func, insert, or_, select, update
+from sqlalchemy import case, create_engine, event, exists, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -185,9 +185,13 @@ class Repository:
                 eligible.append(Offer.watcher_id == watcher_id)
             if platform is not None:
                 eligible.append(Offer.platform == platform)
+            # Never-attempted rows outrank retried rows; among retried rows the
+            # oldest deferral goes first so a fresh failure cannot retake the head.
+            order = (case((Offer.defer_until.is_(None), 0), else_=1),
+                     Offer.defer_until, Offer.id)
             # PostgreSQL locks candidates; SQLite serializes the atomic UPDATE/RETURNING.
             for _ in range(limit):
-                candidate = select(Offer.id).where(*eligible).order_by(Offer.id).limit(1)
+                candidate = select(Offer.id).where(*eligible).order_by(*order).limit(1)
                 if conn.dialect.name == 'postgresql':
                     candidate = candidate.with_for_update(skip_locked=True)
                 token = str(uuid4())
@@ -202,7 +206,7 @@ class Repository:
                     claims.append(Claim(row.id, stage, owner, token, expiry))
                 else:
                     # SQLite < 3.35 has no RETURNING; the BEGIN IMMEDIATE write lock keeps this safe.
-                    picked = conn.scalar(select(Offer.id).where(*eligible).order_by(Offer.id).limit(1))
+                    picked = conn.scalar(select(Offer.id).where(*eligible).order_by(*order).limit(1))
                     if picked is None:
                         break
                     result = conn.execute(update(Offer).where(Offer.id == picked, *eligible).values(**lease_values))
@@ -276,7 +280,17 @@ class Repository:
                 raise StaleClaim('Claim expired, replaced, or already completed')
             return _record(row)
 
-    def record_detail_incomplete(self, claim: Claim, reason: str, *, retry_after_seconds: int = 0):
+    def detail_evidence_attempts(self, offer_id: int) -> int:
+        """Count policy-marked deterministic detail evidence attempts for one offer."""
+        with self.engine.connect() as conn:
+            return int(conn.scalar(
+                select(func.count()).select_from(OfferEvent).where(
+                    OfferEvent.offer_id == offer_id,
+                    OfferEvent.event_type == 'detail_incomplete',
+                    OfferEvent.action == 'detail_evidence')) or 0)
+
+    def record_detail_incomplete(self, claim: Claim, reason: str, *, retry_after_seconds: int = 0,
+                                 evidence_failure: bool = False):
         """Keep a fenced detail claim in needs_detail while releasing the lease.
 
         ``retry_after_seconds`` sets a durable deferral so an unresolved listing
@@ -310,7 +324,10 @@ class Repository:
                        .mappings().first()) if result.rowcount else None
             if row is None:
                 raise StaleClaim('Claim expired, replaced, or already completed')
-            conn.execute(insert(OfferEvent).values(offer_id=claim.offer_id, event_type='detail_incomplete', occurred_at=now, stage=claim.stage, reason=reason, details=claim.stage))
+            conn.execute(insert(OfferEvent).values(
+                offer_id=claim.offer_id, event_type='detail_incomplete', occurred_at=now,
+                stage=claim.stage, reason=reason, details=claim.stage,
+                action='detail_evidence' if evidence_failure else None))
             return _record(row)
 
     def release_claim(self, claim: Claim, reason: str | None = None, *, retry_after_seconds: int = 0):

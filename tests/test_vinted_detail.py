@@ -196,6 +196,48 @@ def test_relative_age_label_is_never_converted_into_a_timestamp():
     assert result.original_price is None and result.price_pln is None
 
 
+def test_measured_relative_age_labels_verify_freshness_without_a_timestamp():
+    fresh = parse_vinted_item_page(
+        page(body='<div itemprop="upload_date"><span>36 min ago</span></div>'), '111')
+    assert fresh.posted_at is None and fresh.age_label == '36 min ago'
+    result = evaluate_vinted_detail(fresh, NOW)
+    assert result.verdict == 'pending_review'
+    assert 'relative freshness' in result.reason and '36 min ago' in result.reason
+
+    for body, verdict in (
+        ('<div itemprop="upload_date"><span>1 godz.</span></div>', 'pending_review'),
+        ('<div itemprop="upload_date"><span>3 hours ago</span></div>', 'rejected'),
+        ('<div itemprop="upload_date"><span>2 dni</span></div>', 'rejected'),
+        ('<div itemprop="upload_date"><span>5 days ago</span></div>', 'rejected'),
+        ('<div itemprop="upload_date"><span>wczoraj</span></div>', 'needs_detail'),
+    ):
+        detail = parse_vinted_item_page(page(body=body), '111')
+        assert detail.posted_at is None
+        evaluated = evaluate_vinted_detail(detail, NOW)
+        assert evaluated.verdict == verdict
+        if verdict == 'rejected':
+            assert 'freshness window' in evaluated.reason
+        if verdict == 'needs_detail':
+            assert 'timestamp is missing' in evaluated.reason
+
+    ambiguous = parse_vinted_item_page(
+        page(body='<div itemprop="upload_date"><span>1 hour ago</span>'
+                  '<span>2 hours ago</span></div>'), '111')
+    assert evaluate_vinted_detail(ambiguous, NOW).verdict == 'needs_detail'
+
+
+def test_relative_age_uses_catalog_settings_without_inventing_a_timestamp():
+    from offer_watcher.catalog import load_catalog_dir
+    catalog = load_catalog_dir(FIXTURES / 'rebrickable')
+    detail = parse_vinted_item_page(
+        page(product_fields={'name': 'LEGO 1001 Start Castle'},
+             body='<div itemprop="upload_date"><span>36 min ago</span></div>'), '111')
+    result = evaluate_vinted_detail(detail, NOW, catalog=catalog)
+    assert result.verdict == 'pending_review'
+    assert 'catalog match 1001-1' in result.reason
+    assert 'relative age' in result.reason and detail.posted_at is None
+
+
 def test_explicit_timestamps_require_timezone_and_must_not_conflict():
     naive = page(offer_fields={'datePosted': '2026-01-15T10:30:00'})
     with pytest.raises(VintedDetailAmbiguousError, match='timezone'):
@@ -310,6 +352,74 @@ def test_offline_completion_keeps_missing_ambiguous_foreign_and_mismatch_needs_d
             repo.engine.dispose()
         assert result.verdict == 'needs_detail'
         assert again and again[0].offer_id == claim.offer_id
+
+
+def test_repeated_deterministic_detail_failures_are_bounded(tmp_path):
+    repo, url, claim = claimed_repo(tmp_path)
+    text = page(html_time=None)
+    try:
+        first = complete_vinted_detail(repo, claim, text, NOW, max_attempts=3)
+        assert first.verdict == 'needs_detail'
+        claim = repo.claim('needs_detail', 'detail-worker', 1, 60)[0]
+        second = complete_vinted_detail(repo, claim, text, NOW, max_attempts=3)
+        assert second.verdict == 'needs_detail'
+        claim = repo.claim('needs_detail', 'detail-worker', 1, 60)[0]
+        third = complete_vinted_detail(repo, claim, text, NOW, max_attempts=3)
+        assert third.verdict == 'rejected' and 'after 3 attempts' in third.reason
+        offer = snapshot(url)[0]['111']
+        assert offer.review_status == 'rejected' and offer.reason == third.reason
+        events = snapshot(url)[1]
+        assert [event.event_type for event in events] == [
+            'ingested', 'detail_incomplete', 'detail_incomplete', 'transition']
+        assert events[-1].details == 'rejected'
+    finally:
+        repo.engine.dispose()
+
+
+def test_fx_unavailable_detail_retry_is_not_bounded(tmp_path):
+    repo, url, claim = claimed_repo(tmp_path)
+    text = page(price=10, currency='EUR', html_time=None)
+    try:
+        result = complete_vinted_detail(repo, claim, text, NOW, max_attempts=1)
+        assert result.verdict == 'needs_detail' and 'no conversion' in result.reason
+        assert snapshot(url)[0]['111'].review_status == 'needs_detail'
+    finally:
+        repo.engine.dispose()
+
+
+def test_acquisition_failures_do_not_count_toward_evidence_attempt_bound(tmp_path):
+    repo, url, claim = claimed_repo(tmp_path)
+    text = page(html_time=None)
+    try:
+        for _ in range(5):
+            repo.record_detail_incomplete(claim, 'detail fetch failed (acquisition_failed)')
+            claim = repo.claim('needs_detail', 'detail-worker', 1, 60)[0]
+        first = complete_vinted_detail(repo, claim, text, NOW, max_attempts=2)
+        assert first.verdict == 'needs_detail'
+        claim = repo.claim('needs_detail', 'detail-worker', 1, 60)[0]
+        second = complete_vinted_detail(repo, claim, text, NOW, max_attempts=2)
+        assert second.verdict == 'rejected' and 'after 2 attempts' in second.reason
+    finally:
+        repo.engine.dispose()
+
+
+def test_historical_unmarked_detail_events_do_not_consume_attempt_budget(tmp_path):
+    repo, url, claim = claimed_repo(tmp_path)
+    text = page(html_time=None)
+    try:
+        with repo.engine.begin() as conn:
+            for _ in range(275):
+                conn.execute(OfferEvent.__table__.insert().values(
+                    offer_id=claim.offer_id, event_type='detail_incomplete',
+                    occurred_at=datetime.now(timezone.utc), stage='needs_detail',
+                    reason='detail explicit posting timestamp is missing', details='needs_detail'))
+        first = complete_vinted_detail(repo, claim, text, NOW, max_attempts=2)
+        assert first.verdict == 'needs_detail'
+        claim = repo.claim('needs_detail', 'detail-worker', 1, 60)[0]
+        second = complete_vinted_detail(repo, claim, text, NOW, max_attempts=2)
+        assert second.verdict == 'rejected' and 'after 2 attempts' in second.reason
+    finally:
+        repo.engine.dispose()
 
 
 def test_stale_or_expired_claim_cannot_complete_or_defer(tmp_path):

@@ -2,9 +2,10 @@
 
 This module only reads saved page text.  It never fetches pages, follows links,
 loads cookies, or converts currencies.  Product/Offer JSON-LD is treated as the
-authoritative detail price/currency source, while freshness may only come from
-an explicit, timezone-aware timestamp.  Relative labels such as ``godziny`` are
-never converted into timestamps.
+authoritative detail price/currency source.  Freshness may come from an
+explicit, timezone-aware timestamp or, when absent, a measured relative age
+label captured from the page; labels are never converted into fabricated
+timestamps.
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -16,7 +17,7 @@ from urllib.parse import urlsplit
 
 from .fx import DEFAULT_MAX_RATE_AGE_DAYS, FxUnavailable, quote_to_pln
 from .listings import ListingPrice, NormalizedListing
-from .prefilter import DEFAULT_MAX_PRICE, freshness_hours, prefilter
+from .prefilter import DEFAULT_MAX_PRICE, _catalog_result, freshness_hours, prefilter
 from .repository import OfferRecord, Repository
 
 _ALLOWED_HOSTS = frozenset(('vinted.pl', 'www.vinted.pl'))
@@ -29,6 +30,15 @@ _VOID_TAGS = frozenset((
     'link', 'meta', 'param', 'source', 'track', 'wbr',
 ))
 _TIMESTAMP_FIELDS = ('datePosted', 'datePublished')
+_UNIT_END = r'(?![^\W\d_])'
+_RELATIVE_AGE_PATTERNS = (
+    (re.compile(r'(?<!\d)(\d+)\s*(?:min\.?|minut\w*|minutes?)' + _UNIT_END, re.I), 1),
+    (re.compile(r'(?<!\d)(\d+)\s*(?:godz\.?|godzin\w*|hours?|hrs?\.?)' + _UNIT_END, re.I), 60),
+    (re.compile(r'(?<!\d)(\d+)\s*(?:dzie[nń]|dni\w*|days?)' + _UNIT_END, re.I), 1440),
+    (re.compile(r'(?<!\d)(\d+)\s*(?:tyg\.?|tygodni\w*|weeks?)' + _UNIT_END, re.I), 10080),
+    (re.compile(r'(?<!\d)(\d+)\s*(?:mies\w*|months?)' + _UNIT_END, re.I), 43200),
+    (re.compile(r'(?<!\d)(\d+)\s*(?:rok\w*|lat\w*|years?)' + _UNIT_END, re.I), 525600),
+)
 
 
 class VintedDetailError(ValueError):
@@ -65,6 +75,7 @@ class VintedItemDetail:
     price: ListingPrice
     posted_at: datetime | None
     image_urls: tuple[str, ...] = ()
+    age_label: str | None = None
 
 
 def _image_url(value):
@@ -172,6 +183,17 @@ def _explicit_timestamp(value, source):
     return parsed.astimezone(timezone.utc)
 
 
+def _relative_age_options(label):
+    """Measured minute values from supported relative labels; unit-only/calendar labels yield ()."""
+    if not isinstance(label, str) or not label.strip():
+        return ()
+    values = set()
+    for pattern, multiplier in _RELATIVE_AGE_PATTERNS:
+        for match in pattern.finditer(label):
+            values.add(int(match.group(1)) * multiplier)
+    return tuple(sorted(values))
+
+
 class _DetailParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -180,6 +202,7 @@ class _DetailParser(HTMLParser):
         self.og_urls = []
         self.interstitial = False
         self.datetime_values = []
+        self.upload_text = []
         self.ld_json_blocks = []
         self._upload_depth = 0
 
@@ -246,6 +269,8 @@ class _DetailParser(HTMLParser):
     def handle_data(self, data):
         if self.stack and self.stack[-1]['script'] is not None:
             self.stack[-1]['script'].append(data)
+        if self._upload_depth > 0:
+            self.upload_text.append(data)
 
 
 def _products(value):
@@ -340,7 +365,8 @@ def _parse_detail(text, expected_listing_id):
     if len(unique_timestamps) > 1:
         raise VintedDetailAmbiguousError(
             'Vinted item page has conflicting explicit timestamps')
-    posted_at = unique_timestamps[0] if unique_timestamps else None
+    posted_at = unique_timestamps[0] if len(unique_timestamps) else None
+    age_label = ' '.join(' '.join(parser.upload_text).split()) or None
 
     name = product.get('name')
     title = ' '.join(name.split()).strip() if isinstance(name, str) else None
@@ -351,6 +377,7 @@ def _parse_detail(text, expected_listing_id):
         price=ListingPrice('priced', amount, currency),
         posted_at=posted_at,
         image_urls=_product_images(product),
+        age_label=age_label,
     )
 
 
@@ -422,35 +449,65 @@ def evaluate_vinted_detail(detail: VintedItemDetail, now: datetime,
     if pln > cap:
         return VintedDetailResult(
             'rejected', 'detail verified asking price is above asking-price cap' + suffix, **evidence)
-    if detail.posted_at is None:
-        return VintedDetailResult(
-            'needs_detail', 'detail explicit posting timestamp is missing')
-    if detail.posted_at > now:
-        return VintedDetailResult(
-            'needs_detail', 'detail posting timestamp is after verification time')
     window = timedelta(hours=freshness_hours(now, day_hours, night_hours))
-    if now - detail.posted_at > window:
-        return VintedDetailResult(
-            'rejected', 'detail verified posting is outside the freshness window' + suffix, **evidence)
+    relative_note = ''
+    if detail.posted_at is not None:
+        if detail.posted_at > now:
+            return VintedDetailResult(
+                'needs_detail', 'detail posting timestamp is after verification time')
+        if now - detail.posted_at > window:
+            return VintedDetailResult(
+                'rejected', 'detail verified posting is outside the freshness window' + suffix, **evidence)
+    else:
+        ages = _relative_age_options(detail.age_label)
+        if len(ages) > 1:
+            return VintedDetailResult('needs_detail', 'detail relative posting age is ambiguous')
+        if not ages:
+            return VintedDetailResult(
+                'needs_detail',
+                'detail posting timestamp is missing and relative age is unavailable')
+        if timedelta(minutes=ages[0]) > window:
+            return VintedDetailResult(
+                'rejected',
+                'detail verified relative posting age is outside the freshness window'
+                f' (label: {detail.age_label})' + suffix, **evidence)
+        relative_note = f' (relative age: {detail.age_label})'
     if catalog is not None:
-        verified_price = ListingPrice('priced', pln, 'PLN')
-        listing = NormalizedListing(
-            platform='vinted', listing_id=detail.listing_id, title=detail.title,
-            listing_url=detail.listing_url, price=verified_price,
-            posted_at=detail.posted_at.isoformat(), refreshed_at=None)
-        checked = prefilter(listing, now, cap, catalog=catalog,
-                            day_hours=day_hours, night_hours=night_hours)
+        if detail.posted_at is not None:
+            verified_price = ListingPrice('priced', pln, 'PLN')
+            listing = NormalizedListing(
+                platform='vinted', listing_id=detail.listing_id, title=detail.title,
+                listing_url=detail.listing_url, price=verified_price,
+                posted_at=detail.posted_at.isoformat(), refreshed_at=None)
+            checked = prefilter(listing, now, cap, catalog=catalog,
+                                day_hours=day_hours, night_hours=night_hours)
+        else:
+            checked = _catalog_result(
+                catalog.classify(detail.title), pln, amount, price.currency, 'relative',
+                policy=getattr(catalog, 'policy', None))
         if checked.verdict == 'rejected':
             return VintedDetailResult('rejected', checked.reason + suffix, **evidence)
         if checked.verdict != 'pending_review':
             return VintedDetailResult('needs_detail', 'detail catalog eligibility is unverified')
-        return VintedDetailResult('pending_review', checked.reason + suffix, **evidence)
+        return VintedDetailResult(
+            'pending_review', checked.reason + relative_note + suffix, **evidence)
+    if detail.posted_at is not None:
+        return VintedDetailResult(
+            'pending_review', 'detail verified price and freshness' + suffix, **evidence)
     return VintedDetailResult(
-        'pending_review', 'detail verified price and freshness' + suffix, **evidence)
+        'pending_review', 'detail verified price and relative freshness' + relative_note + suffix,
+        **evidence)
 
 
 def _parse_failure_reason(exc: VintedDetailError):
     return f'detail verification failed ({exc.reason}): {exc}'
+
+
+def _terminal_evidence_failure(reason: str) -> bool:
+    """Only deterministic evidence failures are bounded; fetch/FX/time-skew waits stay retryable."""
+    return not any(token in reason for token in (
+        'NBP rate', 'after verification time', 'no conversion', 'detail fetch failed',
+        '(interstitial)'))
 
 
 def complete_vinted_detail(repository: Repository, claim, html_text: str,
@@ -458,21 +515,41 @@ def complete_vinted_detail(repository: Repository, claim, html_text: str,
                            catalog=None, fx=None, max_rate_age_days: int = DEFAULT_MAX_RATE_AGE_DAYS,
                            day_hours: int = 2, night_hours: int = 6,
                            retry_after_seconds: int = 0,
-                           raise_interstitial: bool = False) -> VintedDetailResult:
+                           raise_interstitial: bool = False,
+                           max_attempts: int | None = None) -> VintedDetailResult:
     """Verify a fenced needs_detail claim against saved item HTML for its listing.
 
     Missing, ambiguous, malformed, interstitial, or mismatched evidence keeps the
-    offer in needs_detail and releases the claim.  Only verified eligible detail
-    evidence advances to pending_review; authoritative over-cap/stale evidence may
-    reject.  No approval, delivery, or notification transition is performed.
+    offer in needs_detail and releases the claim, unless ``max_attempts`` bounds
+    repeated deterministic evidence failures with a terminal rejection.  Only
+    verified eligible detail evidence advances to pending_review; authoritative
+    over-cap/stale evidence may reject.  No approval, delivery, or notification
+    transition is performed.
     """
     if claim.stage != 'needs_detail':
         raise ValueError('Vinted detail completion requires a needs_detail claim')
+    if max_attempts is not None and (
+            isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1):
+        raise ValueError('max_attempts must be a positive integer or None')
     now = _aware_now(now)
     _cap(max_price)
     record = repository.claimed_offer(claim)
     if record.platform != 'vinted':
         raise ValueError('Vinted detail completion requires a vinted offer')
+
+    def _incomplete(reason: str, *, detail=None, terminal_eligible: bool = True) -> VintedDetailResult:
+        attempts = repository.detail_evidence_attempts(claim.offer_id) + 1
+        deterministic = terminal_eligible and _terminal_evidence_failure(reason)
+        if max_attempts is not None and attempts >= max_attempts and deterministic:
+            updated = repository.complete(
+                claim, 'rejected',
+                f'detail evidence unavailable after {attempts} attempts: {reason}')
+            return VintedDetailResult('rejected', updated.reason, detail=detail, offer=updated)
+        updated = repository.record_detail_incomplete(
+            claim, reason, retry_after_seconds=retry_after_seconds,
+            evidence_failure=deterministic)
+        return VintedDetailResult('needs_detail', reason, detail=detail, offer=updated)
+
     try:
         detail = _parse_detail(html_text, record.listing_id)
     except VintedDetailInterstitialError:
@@ -484,17 +561,12 @@ def complete_vinted_detail(repository: Repository, claim, html_text: str,
             claim, reason, retry_after_seconds=retry_after_seconds)
         return VintedDetailResult('needs_detail', reason, offer=updated)
     except VintedDetailError as exc:
-        reason = _parse_failure_reason(exc)
-        updated = repository.record_detail_incomplete(
-            claim, reason, retry_after_seconds=retry_after_seconds)
-        return VintedDetailResult('needs_detail', reason, offer=updated)
+        return _incomplete(_parse_failure_reason(exc))
     result = evaluate_vinted_detail(
         detail, now, max_price, catalog=catalog, fx=fx,
         max_rate_age_days=max_rate_age_days, day_hours=day_hours, night_hours=night_hours)
     if result.verdict == 'needs_detail':
-        updated = repository.record_detail_incomplete(
-            claim, result.reason, retry_after_seconds=retry_after_seconds)
-        return VintedDetailResult(result.verdict, result.reason, detail=detail, offer=updated)
+        return _incomplete(result.reason, detail=detail)
     updated = repository.complete(
         claim, result.verdict, result.reason,
         original_price=result.original_price,

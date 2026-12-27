@@ -15,6 +15,7 @@ from offer_watcher.catalog import CatalogDecision
 from offer_watcher.config import load_config
 from offer_watcher.fx import NbpTable
 from offer_watcher.ingestion import VINTED_DETAIL_REASON
+from offer_watcher.listings import ParseResult
 from offer_watcher.models import Offer, OfferEvent, ScrapeRun
 from offer_watcher.olx import olx_search_url
 from offer_watcher.repository import Observation, Repository, StaleClaim
@@ -427,6 +428,117 @@ def test_vinted_unresolved_detail_is_deferred_and_does_not_reclaim_immediately(t
                          .values(defer_until=datetime(2000, 1, 1, tzinfo=timezone.utc)))
         again = repo.claim('needs_detail', 'third-worker', 10, 60)
         assert offer.id in {claim.offer_id for claim in again}
+    finally:
+        repo.engine.dispose()
+
+
+def test_vinted_relative_age_detail_completes_without_explicit_timestamp(tmp_path):
+    url = migrate(tmp_path / 'scratch.db')
+    repo = Repository(url)
+    searched = vinted_search_url('vintage lego')
+    catalog = {'status': 200, 'body_file': str(FIXTURES / 'vinted_catalog_synthetic.html')}
+    body = vinted_detail_page('111', include_time=False).replace(
+        '</body>', '<div itemprop="upload_date"><span>36 min ago</span></div></body>')
+    transport = FixtureTransport({
+        searched: catalog,
+        vinted_item_url('111'): {'status': 200, 'body': body},
+    })
+    try:
+        result = run_tick(repo, configure('vinted', max_detail_fetches=1), 'vinted',
+                          now=NOW, transport=transport, force=True)
+        assert result.status == 'ok' and result.summary['details_pending_review'] == 1
+        offers, _, _ = snapshot(url)
+        assert offers['111'].review_status == 'pending_review'
+        assert 'relative age: 36 min ago' in offers['111'].reason
+    finally:
+        repo.engine.dispose()
+
+
+def test_vinted_bounded_detail_attempts_terminate_repeated_evidence_failure(tmp_path):
+    class NoSearchAdapter:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def fetch_search(self, query, page=1, *, now=None):
+            return ParseResult(listings=())
+
+        def fetch_detail(self, listing_id, *, now=None, expected_url=None):
+            return self.inner.fetch_detail(listing_id, now=now, expected_url=expected_url)
+
+    url = migrate(tmp_path / 'scratch.db')
+    repo = Repository(url)
+    inner = VintedBrowserAdapter(FixtureTransport({
+        vinted_item_url('111'): {'status': 200,
+                                 'body': vinted_detail_page('111', include_time=False)},
+    }))
+    adapter = NoSearchAdapter(inner)
+    watcher = configure('vinted', max_detail_fetches=1)
+    vinted = watcher.platforms['vinted'].model_copy(update={'detail_max_attempts': 2})
+    watcher = watcher.model_copy(update={'platforms': {**watcher.platforms, 'vinted': vinted}})
+    try:
+        repo.ingest(Observation('lego-vintage', 'vinted', '111', 'needs_detail',
+                                VINTED_DETAIL_REASON))
+        first = run_tick(repo, watcher, 'vinted', now=NOW, adapter=adapter, force=True)
+        assert first.status == 'ok' and first.summary['details_deferred'] == 1
+        with repo.engine.begin() as conn:
+            conn.execute(update(Offer).where(Offer.listing_id == '111')
+                         .values(defer_until=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+        second = run_tick(repo, watcher, 'vinted', now=NOW + timedelta(seconds=1800),
+                          adapter=adapter, force=True)
+        assert second.status == 'ok' and second.summary['details_rejected'] == 1
+        offers, _, _ = snapshot(url)
+        assert offers['111'].review_status == 'rejected'
+        assert 'after 2 attempts' in offers['111'].reason
+    finally:
+        repo.engine.dispose()
+
+
+def test_vinted_two_ticks_claim_fresh_rows_after_detail_failures(tmp_path):
+    class RecordingDetailFailureAdapter:
+        def __init__(self):
+            self.detail_calls = []
+
+        def fetch_search(self, query, page=1, *, now=None):
+            return ParseResult(listings=())
+
+        def fetch_detail(self, listing_id, *, now=None, expected_url=None):
+            self.detail_calls.append(listing_id)
+            raise AcquisitionError('simulated detail acquisition failure', status=503)
+
+    url = migrate(tmp_path / 'scratch.db')
+    repo = Repository(url)
+    adapter = RecordingDetailFailureAdapter()
+    watcher = configure('vinted', max_detail_fetches=16)
+    try:
+        old = []
+        for i in range(16):
+            record, _ = repo.ingest(Observation(
+                'lego-vintage', 'vinted', f'old-{i}', 'needs_detail',
+                'detail must verify price and freshness'))
+            old.append(record)
+        first = run_tick(repo, watcher, 'vinted', now=NOW, adapter=adapter, force=True)
+        assert first.status == 'ok'
+        assert first.summary['details_claimed'] == 16
+        assert first.summary['details_deferred'] == 16
+        assert adapter.detail_calls == [offer.listing_id for offer in old]
+
+        # Next tick, 300 s retry delay has expired, and 16 live rows are waiting.
+        with repo.engine.begin() as conn:
+            conn.execute(update(Offer).where(Offer.id.in_([offer.id for offer in old]))
+                         .values(defer_until=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+        fresh = []
+        for i in range(16):
+            record, _ = repo.ingest(Observation(
+                'lego-vintage', 'vinted', f'fresh-{i}', 'needs_detail',
+                'detail must verify price and freshness'))
+            fresh.append(record)
+        adapter.detail_calls = []
+        second = run_tick(repo, watcher, 'vinted', now=NOW + timedelta(seconds=1800),
+                          adapter=adapter, force=True)
+        assert second.status == 'ok'
+        assert second.summary['details_claimed'] == 16
+        assert second.summary['details_deferred'] == 16
+        assert adapter.detail_calls == [offer.listing_id for offer in fresh]
     finally:
         repo.engine.dispose()
 

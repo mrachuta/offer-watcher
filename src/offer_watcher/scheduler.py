@@ -390,6 +390,7 @@ def _run_vinted_body(repository, store, watcher, platform_cfg, adapter, now, cat
                     night_hours=watcher.night_window_hours(),
                     retry_after_seconds=platform_cfg.detail_retry_delay_seconds,
                     raise_interstitial=True,
+                    max_attempts=getattr(platform_cfg, 'detail_max_attempts', 3),
                 )
             except VintedDetailInterstitialError as exc:
                 if _safe_release(repository, claim):
