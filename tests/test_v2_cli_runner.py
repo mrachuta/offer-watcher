@@ -225,6 +225,41 @@ def test_apply_migrations_brings_empty_database_to_head(tmp_path):
     assert 'domain_metadata_json' in {c['name'] for c in inspect(create_engine(url)).get_columns('offers')}
 
 
+def test_role_runner_fx_refreshes_every_six_hours_and_warns_when_stale(tmp_path, caplog):
+    import logging
+    import os
+    import time
+    app, watchers = _config(tmp_path)
+    from offer_watcher.config import load_config
+    app_cfg, _ = load_config(app, watchers)
+    app_cfg.data_dir = str(tmp_path / 'data')
+    app_cfg.database_url = f'sqlite:///{tmp_path / "runner.db"}'
+    calls = []
+
+    def fake_fetch(target):
+        calls.append(str(target))
+        target.write_text(json.dumps({'table': 'A', 'effectiveDate': '2026-01-15',
+                                      'rates': [{'code': 'EUR', 'mid': 4.30}]}),
+                          encoding='utf-8')
+
+    runner = RoleRunner(app_cfg, [], ['reviewer'], poll_seconds=0.05,
+                        fx_downloader=fake_fetch)
+    try:
+        with caplog.at_level(logging.WARNING, logger='offer_watcher.runner'):
+            first = runner._fx_for()
+        assert first is not None and len(calls) == 1
+        assert any('days old' in record.getMessage() for record in caplog.records)
+        runner._fx_checked_at -= 5 * 3600
+        assert runner._fx_for() is first and len(calls) == 1
+        target = tmp_path / 'data' / 'fx' / 'nbp_table_a.json'
+        old = time.time() - 7 * 3600
+        os.utime(target, (old, old))
+        runner._fx_checked_at -= 7 * 3600
+        assert runner._fx_for() is not None and len(calls) == 2
+    finally:
+        runner.repository.engine.dispose()
+
+
 def test_runner_shutdown_window_covers_llm_timeout(tmp_path):
     app, watchers = _config(tmp_path)
     from offer_watcher.config import load_config

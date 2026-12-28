@@ -42,7 +42,7 @@ class WebConfig(StrictModel):
 
 
 class FxConfig(StrictModel):
-    max_age_days: int = Field(default=3, ge=1, le=30)
+    max_age_days: int = Field(default=7, ge=1, le=30)
     file: str | None = None
 
 

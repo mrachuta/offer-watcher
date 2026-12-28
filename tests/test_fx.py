@@ -49,7 +49,11 @@ def test_missing_unknown_stale_and_future_rates_do_not_fabricate_a_price():
                     'rates': {'EUR': '4.4'}})
     with pytest.raises(FxUnavailable, match='no source-dated NBP rate for GBP'):
         quote_to_pln(Decimal('10'), 'GBP', loaded, now)
-    stale = table({'effective_date': '2026-01-01', 'table': 'A',
+    # 7 days old is still inside the default outdated bound; 8 days is stale.
+    seven = table({'effective_date': '2026-01-13', 'table': 'A',
+                   'rates': {'EUR': '4.4'}})
+    assert quote_to_pln(Decimal('10'), 'EUR', seven, now).rate == Decimal('4.4')
+    stale = table({'effective_date': '2026-01-12', 'table': 'A',
                    'rates': {'EUR': '4.4'}})
     with pytest.raises(FxUnavailable, match='stale'):
         quote_to_pln(Decimal('10'), 'EUR', stale, now)

@@ -9,11 +9,15 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+import logging
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+_LOG = logging.getLogger('offer_watcher.fx')
 WARSAW = ZoneInfo('Europe/Warsaw')
-DEFAULT_MAX_RATE_AGE_DAYS = 3
+DEFAULT_MAX_RATE_AGE_DAYS = 7
+DEFAULT_NBP_MAX_AGE_SECONDS = 6 * 3600
+DEFAULT_NBP_MAX_CACHE_AGE_SECONDS = 7 * 86400
 
 
 class FxUnavailable(ValueError):
@@ -95,7 +99,6 @@ def load_nbp_table(path) -> NbpTable:
 
 
 NBP_TABLE_A_URL = 'https://api.nbp.pl/api/exchangerates/tables/A/?format=json'
-DEFAULT_NBP_MAX_AGE_SECONDS = 12 * 3600
 
 
 def download_nbp_table(target, *, url: str = NBP_TABLE_A_URL, timeout: float = 30) -> bool:
@@ -113,7 +116,9 @@ def download_nbp_table(target, *, url: str = NBP_TABLE_A_URL, timeout: float = 3
         tmp.write_bytes(data)
         tmp.replace(target)
         return True
-    except Exception:
+    except Exception as exc:
+        _LOG.warning('NBP Table A refresh failed from %s: %s: %s', url,
+                     type(exc).__name__, exc)
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
@@ -122,13 +127,19 @@ def download_nbp_table(target, *, url: str = NBP_TABLE_A_URL, timeout: float = 3
 
 
 def ensure_nbp_table(data_dir, *, max_age_seconds: int = DEFAULT_NBP_MAX_AGE_SECONDS,
+                     max_cache_age_seconds: int = DEFAULT_NBP_MAX_CACHE_AGE_SECONDS,
                      fetcher=None, now=None):
     """Load the NBP Table A export from data_dir, refreshing it when stale.
 
-    Returns an ``NbpTable`` or ``None`` (missing/stale table means non-PLN offers
-    stay unresolved in needs_detail; no rate is ever fabricated).
+    The cache is refreshed at most every ``max_age_seconds`` (default 6 h).  A
+    cache not successfully refreshed for more than ``max_cache_age_seconds``
+    (default 7 days) is treated as outdated.  Returns an ``NbpTable`` or
+    ``None`` (missing/stale table means non-PLN offers stay unresolved in
+    needs_detail; no rate is ever fabricated).  Troubles are logged at warning
+    level so non-PLN stalls are visible in pod logs.
     """
     if not data_dir:
+        _LOG.warning('NBP FX cache directory is not configured; non-PLN offers stay needs_detail')
         return None
     directory = Path(data_dir) / 'fx'
     directory.mkdir(parents=True, exist_ok=True)
@@ -140,14 +151,27 @@ def ensure_nbp_table(data_dir, *, max_age_seconds: int = DEFAULT_NBP_MAX_AGE_SEC
     if stale:
         downloader = fetcher or download_nbp_table
         try:
-            downloader(target)
-        except Exception:
-            pass
+            result = downloader(target)
+            if result is False:
+                _LOG.warning('NBP Table A refresh did not succeed for %s; cached table may be reused only while fresh', target)
+        except Exception as exc:
+            _LOG.warning('NBP Table A refresh failed for %s: %s: %s', target,
+                         type(exc).__name__, exc)
     if not target.is_file():
+        _LOG.warning('NBP Table A cache is missing at %s; non-PLN offers stay needs_detail', target)
+        return None
+    cache_age = current - target.stat().st_mtime
+    if cache_age > max_cache_age_seconds:
+        _LOG.warning(
+            'NBP Table A cache at %s is outdated: last successful refresh was %.1f days ago '
+            '(limit %.1f days); non-PLN offers stay needs_detail',
+            target, cache_age / 86400, max_cache_age_seconds / 86400)
         return None
     try:
         return load_nbp_table(target)
-    except ValueError:
+    except ValueError as exc:
+        _LOG.warning('NBP Table A cache is unreadable at %s: %s; non-PLN offers stay needs_detail',
+                     target, exc)
         return None
 
 

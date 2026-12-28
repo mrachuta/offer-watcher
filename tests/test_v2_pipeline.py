@@ -499,12 +499,41 @@ def test_ensure_nbp_table_refreshes_stale_cache_and_never_fabricates(tmp_path):
     table = ensure_nbp_table(data_dir, fetcher=fake_fetch, now=base)
     assert table is not None and table.rate('EUR') == __import__('decimal').Decimal('4.30')
     assert len(calls) == 1
-    ensure_nbp_table(data_dir, fetcher=fake_fetch, now=base + 3600)
-    assert len(calls) == 1  # fresh cache is reused
-    ensure_nbp_table(data_dir, fetcher=fake_fetch, now=base + 13 * 3600)
+    ensure_nbp_table(data_dir, fetcher=fake_fetch, now=base + 5 * 3600)
+    assert len(calls) == 1  # 6 h refresh interval: fresh cache is reused
+    ensure_nbp_table(data_dir, fetcher=fake_fetch, now=base + 7 * 3600)
     assert len(calls) == 2  # stale Table A refreshed
     missing = ensure_nbp_table(tmp_path / 'other', fetcher=lambda target: None, now=base)
     assert missing is None
+
+
+def test_ensure_nbp_table_outdated_cache_and_refresh_failures_warn(tmp_path, caplog):
+    import json as _json
+    import logging
+    import os
+    import time as _time
+    from offer_watcher.fx import ensure_nbp_table
+    payload = {'table': 'A', 'effectiveDate': '2026-01-15',
+               'rates': [{'code': 'EUR', 'mid': 4.30}]}
+    data_dir = tmp_path / 'data'
+    target = data_dir / 'fx' / 'nbp_table_a.json'
+    target.parent.mkdir(parents=True)
+    target.write_text(_json.dumps(payload), encoding='utf-8')
+    now = _time.time()
+    old = now - 8 * 86400
+    os.utime(target, (old, old))
+    with caplog.at_level(logging.WARNING, logger='offer_watcher.fx'):
+        result = ensure_nbp_table(data_dir, fetcher=lambda path: False, now=now)
+    assert result is None  # last successful refresh > 7 days ago is outdated
+    assert any('outdated' in record.getMessage() for record in caplog.records)
+
+    caplog.clear()
+    empty_dir = tmp_path / 'empty'
+    with caplog.at_level(logging.WARNING, logger='offer_watcher.fx'):
+        missing = ensure_nbp_table(empty_dir, fetcher=lambda path: False, now=now)
+    assert missing is None
+    messages = ' '.join(record.getMessage() for record in caplog.records)
+    assert 'refresh did not succeed' in messages and 'cache is missing' in messages
 
 
 def test_verdicts_use_platform_scoped_identity_for_colliding_listing_ids(tmp_path):

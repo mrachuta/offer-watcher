@@ -214,7 +214,10 @@ behavior.
 (`{"effective_date":"YYYY-MM-DD","table":"A","rates":{"EUR":"4.4513"}}` or the
 NBP API list shape). Non-PLN detail prices are converted only when the export
 has an explicit rate, its effective date is not in the future, and it is no more
-than 3 days old at verification time (Warsaw date). Converted PLN is rounded to
+than 7 days old at verification time (Warsaw date). The NBP Table A cache is
+refreshed at most every 6 hours; a cache not successfully refreshed for more
+than 7 days is treated as outdated and refresh/missing/stale troubles are logged
+at warning level. Converted PLN is rounded to
 0.01 with `ROUND_HALF_UP`, compared to the same inclusive 60 PLN cap, and the
 catalog prefilter for non-PLN offers receives the verified converted PLN amount
 while `original_price` / `original_currency` preserve the detail price. The rate

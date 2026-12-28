@@ -100,7 +100,10 @@ def _load_fx(app_cfg):
     try:
         from ..fx import load_nbp_table
         return load_nbp_table(Path(path))
-    except Exception:
+    except Exception as exc:
+        _LOG.warning('Unable to load configured NBP FX file %s: %s: %s; '
+                     'non-PLN offers stay needs_detail',
+                     path, type(exc).__name__, exc)
         return None
 
 
@@ -127,7 +130,7 @@ class RoleRunner:
         self._catalog = None
         self._catalog_checked_at = None
         self._fx = None
-        self._fx_day = None
+        self._fx_checked_at = None
         self._refresh_lock = threading.RLock()
 
     # -- helpers ----------------------------------------------------------
@@ -167,19 +170,37 @@ class RoleRunner:
             return self._catalog
 
     def _fx_for(self):
-        """Configured NBP export file, else a daily-refreshed cache under data_dir."""
-        today = datetime.now(timezone.utc).date()
+        """Configured NBP export file, else a 6-hour-refreshed cache under data_dir."""
+        from ..fx import (DEFAULT_MAX_RATE_AGE_DAYS, DEFAULT_NBP_MAX_AGE_SECONDS,
+                          WARSAW, ensure_nbp_table)
+        now = datetime.now(timezone.utc)
+        now_ts = now.timestamp()
         with self._refresh_lock:
-            if self._fx_day != today:
-                configured = getattr(self.app_cfg.fx, 'file', None)
-                if configured:
-                    self._fx = _load_fx(self.app_cfg)
-                else:
-                    from ..fx import ensure_nbp_table
-                    self._fx = ensure_nbp_table(self.app_cfg.data_dir or None,
-                                                fetcher=self.fx_downloader,
-                                                now=datetime.now(timezone.utc).timestamp())
-                self._fx_day = today
+            if (self._fx_checked_at is not None
+                    and now_ts - self._fx_checked_at < DEFAULT_NBP_MAX_AGE_SECONDS):
+                return self._fx
+            configured = getattr(self.app_cfg.fx, 'file', None)
+            if configured:
+                self._fx = _load_fx(self.app_cfg)
+            else:
+                self._fx = ensure_nbp_table(self.app_cfg.data_dir or None,
+                                            fetcher=self.fx_downloader, now=now_ts)
+            self._fx_checked_at = now_ts
+            max_days = getattr(self.app_cfg.fx, 'max_age_days', DEFAULT_MAX_RATE_AGE_DAYS)
+            if self._fx is None:
+                _LOG.warning('FX unavailable; non-PLN offers will stay needs_detail until an NBP table refresh succeeds')
+            else:
+                today = now.astimezone(WARSAW).date()
+                age = (today - self._fx.effective_date).days
+                if self._fx.effective_date > today:
+                    _LOG.warning(
+                        'FX table effective %s is after current date %s; non-PLN offers will stay needs_detail',
+                        self._fx.effective_date.isoformat(), today.isoformat())
+                elif age > max_days:
+                    _LOG.warning(
+                        'FX table effective %s is %s days old (limit %s); non-PLN offers will stay needs_detail '
+                        'until an NBP table refresh succeeds',
+                        self._fx.effective_date.isoformat(), age, max_days)
             return self._fx
 
     # -- thread bodies ----------------------------------------------------
@@ -194,7 +215,7 @@ class RoleRunner:
                 result = run_tick(
                     self.repository, watcher, platform, now=now,
                     catalog=self._catalog_for(), fx=self._fx_for(), domain=domain,
-                    max_rate_age_days=getattr(self.app_cfg.fx, 'max_age_days', 3),
+                    max_rate_age_days=getattr(self.app_cfg.fx, 'max_age_days', 7),
                     owner=f'runner:{watcher.id}:{platform}', data_dir=self.app_cfg.data_dir)
             except Exception as exc:  # keep the loop alive; surface the error type
                 _LOG.warning('scrape %s/%s raised %s: %s', watcher.id, platform,
