@@ -93,6 +93,22 @@ class LegoVintageDomain(BaseDomain):
             verdict, reason = route_vinted_card(listing)
             metadata = (self.catalog_metadata(listing.title, catalog_view)
                         if has_set_number(listing.title) else None)
+            if metadata and metadata.get('catalog_status') in ('rejected', 'accessory_only'):
+                status = metadata['catalog_status']
+                if status == 'accessory_only':
+                    veto_reason = 'catalog listing is accessory-only'
+                else:
+                    reasons = {part.strip() for part in
+                               str(metadata.get('catalog_reason') or '').split(',') if part.strip()}
+                    if reasons == {'year'}:
+                        veto_reason = (f'catalog prefilter rejected: set outside '
+                                       f'{self.min_year}-{self.max_year} vintage range')
+                    elif reasons == {'excluded_theme'}:
+                        veto_reason = 'catalog prefilter rejected: set in excluded theme'
+                    else:
+                        veto_reason = ('catalog prefilter rejected: set outside vintage policy '
+                                       '(year and excluded theme)')
+                return CardDecision('rejected', veto_reason, metadata=metadata)
             return CardDecision(verdict, reason, metadata=metadata)
         result = prefilter(
             listing, now, cap, catalog=catalog_view,

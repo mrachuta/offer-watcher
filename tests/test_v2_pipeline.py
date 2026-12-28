@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from offer_watcher.config import WatcherConfig, load_config
@@ -482,6 +482,34 @@ def test_catalog_metadata_is_persisted_and_vetoes_accessory_acceptance(tmp_path)
         repo.engine.dispose()
 
 
+def test_catalog_veto_rejects_out_of_policy_vinted_cards_at_ingestion():
+    from offer_watcher.catalog import load_catalog_dir
+    from offer_watcher.listings import ListingPrice, NormalizedListing
+    from offer_watcher.config import WatcherConfig
+    from offer_watcher.domains import get_domain
+    config = WatcherConfig.model_validate({
+        'id': 'w1', 'domain': 'lego_vintage',
+        'platforms': {'olx': {'interval_seconds': 60, 'queries': ['q']}},
+    })
+    catalog = load_catalog_dir(ROOT / 'tests/fixtures/rebrickable')
+    domain = get_domain(config, catalog)
+
+    def card(listing_id, title):
+        return NormalizedListing(
+            'vinted', listing_id, title, f'https://www.vinted.pl/items/{listing_id}',
+            ListingPrice('priced', 50, 'PLN'), None, None,
+            ('https://images1.vinted.net/x.webp',))
+
+    modern = domain.prefilter_card(card('401', 'LEGO 1004 Modern Castle'), NOW, catalog=catalog)
+    assert modern.verdict == 'rejected' and modern.reason.startswith('catalog prefilter rejected')
+    assert modern.metadata['catalog_status'] == 'rejected'
+    accessory = domain.prefilter_card(card('402', 'LEGO 1001 tylko pudełko'), NOW, catalog=catalog)
+    assert accessory.verdict == 'rejected' and accessory.reason == 'catalog listing is accessory-only'
+    eligible = domain.prefilter_card(card('403', 'LEGO 1001 Start Castle'), NOW, catalog=catalog)
+    assert eligible.verdict == 'needs_detail'
+    assert eligible.metadata['catalog_status'] == 'eligible'
+
+
 def test_ensure_nbp_table_refreshes_stale_cache_and_never_fabricates(tmp_path):
     import json as _json
     import time as _time
@@ -691,6 +719,40 @@ def test_vision_routing_covers_suspicious_and_short_description_offers(tmp_path)
         assert repo.get_offer(no_images.id).lease_token is None
         assert repo.get_offer(no_images.id).vision_checked is None
         assert 'text-m' not in seen
+    finally:
+        repo.engine.dispose()
+
+
+def test_vision_offer_without_images_is_rejected_after_bounded_deferrals(tmp_path):
+    repo, _ = make_repo(tmp_path)
+    watcher = watcher_config(tmp_path)
+    domain = get_domain(watcher)
+    try:
+        offer, _ = repo.ingest(Observation(
+            'w1', 'olx', '303', 'pending_review', 'prefilter passed',
+            title='zestawy lego bez set number'))
+        seen = []
+
+        def handler(model, messages):
+            seen.append(model)
+            return _reply(verdicts=[])
+
+        for attempt in range(1, 4):
+            with repo.engine.begin() as conn:
+                conn.execute(update(Offer).where(Offer.id == offer.id).values(defer_until=None))
+            report = run_review(repo, watcher, FakeLLM(handler), domain,
+                                image_fetcher=lambda url: tiny_jpeg(), now=NOW)
+            assert report.claimed == 1
+            current = repo.get_offer(offer.id)
+            if attempt < 3:
+                assert report.deferred == 1 and report.released == 1
+                assert current.review_status == 'pending_review'
+            else:
+                assert report.rejected == 1 and report.decided == 1
+                assert current.review_status == 'rejected'
+                assert 'after 3 attempts' in current.reason
+                assert current.vision_checked is False
+        assert seen == []
     finally:
         repo.engine.dispose()
 

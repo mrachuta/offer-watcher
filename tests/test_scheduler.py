@@ -493,6 +493,46 @@ def test_vinted_bounded_detail_attempts_terminate_repeated_evidence_failure(tmp_
         repo.engine.dispose()
 
 
+def test_vinted_tick_expires_aged_needs_detail_and_claims_newest_first(tmp_path):
+    class NoSearchDetailFailureAdapter:
+        def __init__(self):
+            self.detail_calls = []
+
+        def fetch_search(self, query, page=1, *, now=None):
+            return ParseResult(listings=())
+
+        def fetch_detail(self, listing_id, *, now=None, expected_url=None):
+            self.detail_calls.append(listing_id)
+            raise AcquisitionError('simulated detail acquisition failure', status=503)
+
+    url = migrate(tmp_path / 'scratch.db')
+    repo = Repository(url)
+    adapter = NoSearchDetailFailureAdapter()
+    watcher = configure('vinted', max_detail_fetches=1)
+    try:
+        old, _ = repo.ingest(Observation('lego-vintage', 'vinted', 'old-1', 'needs_detail',
+                                         VINTED_DETAIL_REASON))
+        new, _ = repo.ingest(Observation('lego-vintage', 'vinted', 'new-1', 'needs_detail',
+                                         VINTED_DETAIL_REASON))
+        with repo.engine.begin() as conn:
+            conn.execute(update(Offer).where(Offer.id == old.id)
+                         .values(first_seen_at=NOW - timedelta(hours=48)))
+            conn.execute(update(Offer).where(Offer.id == new.id)
+                         .values(first_seen_at=NOW - timedelta(minutes=5)))
+        result = run_tick(repo, watcher, 'vinted', now=NOW, adapter=adapter, force=True)
+        assert result.status == 'ok'
+        assert result.summary['details_expired'] == 1
+        assert result.summary['details_claimed'] == 1
+        assert adapter.detail_calls == ['new-1']
+        offers, _, _ = snapshot(url)
+        assert offers['old-1'].review_status == 'archived'
+        assert offers['old-1'].stage == 'detail_expired'
+        assert 'older than 24h' in offers['old-1'].reason
+        assert offers['new-1'].review_status == 'needs_detail'
+    finally:
+        repo.engine.dispose()
+
+
 def test_vinted_two_ticks_claim_fresh_rows_after_detail_failures(tmp_path):
     class RecordingDetailFailureAdapter:
         def __init__(self):
@@ -516,6 +556,9 @@ def test_vinted_two_ticks_claim_fresh_rows_after_detail_failures(tmp_path):
                 'lego-vintage', 'vinted', f'old-{i}', 'needs_detail',
                 'detail must verify price and freshness'))
             old.append(record)
+        with repo.engine.begin() as conn:
+            conn.execute(update(Offer).where(Offer.id.in_([offer.id for offer in old]))
+                         .values(first_seen_at=NOW - timedelta(hours=2)))
         first = run_tick(repo, watcher, 'vinted', now=NOW, adapter=adapter, force=True)
         assert first.status == 'ok'
         assert first.summary['details_claimed'] == 16
@@ -525,13 +568,17 @@ def test_vinted_two_ticks_claim_fresh_rows_after_detail_failures(tmp_path):
         # Next tick, 300 s retry delay has expired, and 16 live rows are waiting.
         with repo.engine.begin() as conn:
             conn.execute(update(Offer).where(Offer.id.in_([offer.id for offer in old]))
-                         .values(defer_until=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+                         .values(defer_until=datetime(2000, 1, 1, tzinfo=timezone.utc),
+                                 first_seen_at=NOW - timedelta(hours=2)))
         fresh = []
         for i in range(16):
             record, _ = repo.ingest(Observation(
                 'lego-vintage', 'vinted', f'fresh-{i}', 'needs_detail',
                 'detail must verify price and freshness'))
             fresh.append(record)
+        with repo.engine.begin() as conn:
+            conn.execute(update(Offer).where(Offer.id.in_([offer.id for offer in fresh]))
+                         .values(first_seen_at=NOW))
         adapter.detail_calls = []
         second = run_tick(repo, watcher, 'vinted', now=NOW + timedelta(seconds=1800),
                           adapter=adapter, force=True)
@@ -592,7 +639,7 @@ def test_vinted_detail_uses_configured_catalog_policy(tmp_path):
     try:
         result = run_tick(repo, watcher, 'vinted', now=NOW, transport=transport,
                           catalog=catalog, force=True, domain=domain)
-        assert result.summary['details_rejected'] == 1
+        assert result.summary['details_fetched'] == 0
         offers, _, _ = snapshot(url)
         offer = offers['111']
         assert offer.review_status == 'rejected'

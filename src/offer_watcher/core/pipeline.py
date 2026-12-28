@@ -17,6 +17,8 @@ from ..repository import Claim, OfferRecord, Repository, StaleClaim
 from ..state import RuntimeStore
 
 DEFAULT_LEASE_SECONDS = 300
+REVIEW_DEFERRAL_MAX_ATTEMPTS = 3
+NO_IMAGE_REVIEW_REASON = 'vision review required but listing has no usable images'
 IMAGE_HOSTS = ('vinted.net', 'cdn.rebrickable.com', 'olxcdn.com')
 
 
@@ -360,10 +362,27 @@ def run_review(repository: Repository, watcher, llm, domain, *, metrics=None, no
         vision = domain.needs_vision(item.record)
         if vision and not _images(item.record):
             # Never fall back to text review when visual evidence is required.
+            attempts = repository.release_reason_count(
+                item.record.id, NO_IMAGE_REVIEW_REASON) + 1
+            if attempts >= REVIEW_DEFERRAL_MAX_ATTEMPTS:
+                try:
+                    repository.complete(
+                        item.claim, 'rejected',
+                        f'step2 review rejected: {NO_IMAGE_REVIEW_REASON}; '
+                        f'no usable photos after {attempts} attempts',
+                        model=None, vision_checked=False, action='review',
+                        metadata={'step': 'step2_review', 'vision_required': True,
+                                  'no_images': True})
+                except StaleClaim:
+                    report.released += 1
+                    continue
+                report.decided += 1
+                report.rejected += 1
+                continue
             report.deferred += 1
             try:
                 repository.release_claim(
-                    item.claim, 'vision review required but listing has no usable images; requeued',
+                    item.claim, f'{NO_IMAGE_REVIEW_REASON}; requeued',
                     retry_after_seconds=60)
                 report.released += 1
             except StaleClaim:

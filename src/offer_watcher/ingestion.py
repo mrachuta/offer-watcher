@@ -31,6 +31,7 @@ def ingest_listings(repository: Repository, listings, watcher_id: str, now: date
     if not isinstance(watcher_id, str) or not watcher_id.strip():
         raise ValueError('A watcher ID is required')
     listings = tuple(listings)
+    batch_now = repository.now()
     queued = rejected = duplicates = 0
     for listing in listings:
         if domain is not None:
@@ -54,7 +55,7 @@ def ingest_listings(repository: Repository, listings, watcher_id: str, now: date
             price_pln=result.price_pln,
             image_urls=tuple(listing.image_urls or ()),
             domain_metadata=getattr(decision, 'metadata', None),
-        ))
+        ), now=batch_now)
         if not created:
             duplicates += 1
         elif result.verdict == 'pending_review':
@@ -89,6 +90,7 @@ def ingest_vinted_listings(repository: Repository, listings, watcher_id: str, *,
     if not isinstance(watcher_id, str) or not watcher_id.strip():
         raise ValueError('A watcher ID is required')
     listings = tuple(listings)
+    batch_now = repository.now()
     queued = duplicates = 0
     for listing in listings:
         _, created = repository.ingest(Observation(
@@ -100,7 +102,7 @@ def ingest_vinted_listings(repository: Repository, listings, watcher_id: str, *,
             title=listing.title,
             listing_url=listing.listing_url,
             image_urls=tuple(listing.image_urls or ()),
-        ))
+        ), now=batch_now)
         if created:
             queued += 1
         else:
@@ -136,6 +138,7 @@ def ingest_vinted_cards(repository: Repository, listings, watcher_id: str, *,
     if not isinstance(watcher_id, str) or not watcher_id.strip():
         raise ValueError('A watcher ID is required')
     listings = tuple(listings)
+    batch_now = repository.now()
     queued_detail = queued_triage = duplicates = rejected = 0
     for listing in listings:
         if domain is not None and now is not None:
@@ -154,7 +157,7 @@ def ingest_vinted_cards(repository: Repository, listings, watcher_id: str, *,
             listing_url=listing.listing_url,
             image_urls=tuple(listing.image_urls or ()),
             domain_metadata=getattr(decision, 'metadata', None) if decision is not None else None,
-        ))
+        ), now=batch_now)
         if not created:
             duplicates += 1
         elif verdict == 'needs_triage':

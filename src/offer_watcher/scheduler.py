@@ -130,6 +130,7 @@ def _base_summary(watcher: WatcherConfig, platform_cfg: PlatformConfig, platform
         'details_rejected': 0,
         'details_deferred': 0,
         'details_released': 0,
+        'details_expired': 0,
         'failure': None,
         'phase': None,
         'http_status': None,
@@ -320,6 +321,11 @@ def _run_vinted_body(repository, store, watcher, platform_cfg, adapter, now, cat
     summary['duplicates'] = cards.duplicates
     summary['rejected'] = cards.rejected
 
+    max_age_hours = getattr(platform_cfg, 'detail_max_age_hours', 24)
+    cutoff = now - timedelta(hours=max_age_hours)
+    summary['details_expired'] = repository.expire_aged_needs_detail(
+        watcher.id, 'vinted', cutoff,
+        reason=f'detail verification skipped: older than {max_age_hours}h; freshness expired')
     if platform_cfg.max_detail_fetches <= 0:
         return 'ok'
     owner = f'scheduler:{watcher.id}:vinted:detail'
@@ -328,7 +334,7 @@ def _run_vinted_body(repository, store, watcher, platform_cfg, adapter, now, cat
         guard.renew()
         claims = repository.claim(
             'needs_detail', owner, 1, lease_seconds,
-            watcher_id=watcher.id, platform='vinted')
+            watcher_id=watcher.id, platform='vinted', newest_first=True)
         if not claims:
             break
         claim = claims[0]

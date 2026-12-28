@@ -185,6 +185,19 @@ def test_claim_prefers_unattempted_rows_over_expired_deferrals(repo):
     assert {claim.offer_id for claim in claims} == {offer.id for offer in fresh}
 
 
+def test_claim_newest_first_orders_recent_offer_before_older(repo):
+    old, _ = repo.ingest(observation('older-offer', verdict='needs_detail'))
+    new, _ = repo.ingest(observation('newer-offer', verdict='needs_detail'))
+    now = datetime.now(timezone.utc)
+    with repo.engine.begin() as conn:
+        conn.execute(update(Offer).where(Offer.id == old.id)
+                     .values(first_seen_at=now - timedelta(hours=2)))
+        conn.execute(update(Offer).where(Offer.id == new.id)
+                     .values(first_seen_at=now - timedelta(minutes=5)))
+    claims = repo.claim('needs_detail', 'worker', 1, 60, newest_first=True)
+    assert claims and claims[0].offer_id == new.id
+
+
 def test_claim_orders_expired_deferrals_oldest_first(repo):
     newer_deferral, _ = repo.ingest(observation('newer-deferral', verdict='needs_detail'))
     older_deferral, _ = repo.ingest(observation('older-deferral', verdict='needs_detail'))

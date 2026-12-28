@@ -164,9 +164,9 @@ production job. Manual saved-page commands (`ingest-olx-html`,
 
 Platform config fields now wired by the tick: `queries`,
 `interval_seconds`, `max_search_pages`, `max_detail_fetches`,
-`detail_retry_delay_seconds`, `detail_max_attempts`, `retry_after_default_seconds`,
-`detail_retry_after_default_seconds`, `request_timeout_seconds`, and optional
-`transport`. Rules fields wired: `max_price` (default 60 PLN inclusive) and
+`detail_retry_delay_seconds`, `detail_max_attempts`, `detail_max_age_hours`,
+`retry_after_default_seconds`, `detail_retry_after_default_seconds`,
+`request_timeout_seconds`, and optional `transport`. Rules fields wired: `max_price` (default 60 PLN inclusive) and
 `day_freshness_hours` / `night_freshness_hours` (defaults 2/6 to match the
 legacy checkout; see the comparison document before changing for live use).
 Freshness `2/6` at Warsaw midnight–06:00 vs 06:00 onward is unchanged by
@@ -230,6 +230,16 @@ window, while unit-only, calendar-only, conflicting, or missing labels remain
 `platforms.vinted.detail_max_attempts` (default 3): after that many
 `detail_incomplete` attempts the offer is terminally rejected with an explicit
 reason; FX-unavailable and future-timestamp retries remain unbounded.
+Vinted card ingestion applies the catalog veto immediately for recognized
+set-number cards: out-of-policy years, excluded themes, and accessory-only
+listings reject without a detail fetch. Eligible detail claims rotate
+newest-first and `needs_detail` rows older than `detail_max_age_hours` (default
+24) are archived as `detail_expired`, so stale backlog cannot block fresh
+offers. Review-stage offers that require vision but have no usable image URLs
+are requeued up to three times, then terminally rejected instead of looping
+forever; this covers OLX promoted search cards whose `photos` array is empty
+even when the listing page has photos. All cards ingested in one search tick
+share one batch timestamp for stable ordering.
 
 Migration `0004_acquisition` adds `offers.image_urls`, `offers.defer_until`
 (indexed), and `scrape_runs.summary`. Existing schemas upgrade through normal

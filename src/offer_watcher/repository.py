@@ -126,11 +126,16 @@ class Repository:
                 finally:
                     cursor.close()
 
-    def ingest(self, observation: Observation):
+    def now(self) -> datetime:
+        """Database clock normalized to UTC, for consistent batch timestamps."""
+        with self.engine.connect() as conn:
+            return _now(conn)
+
+    def ingest(self, observation: Observation, *, now: datetime | None = None):
         if not all(isinstance(v, str) and v.strip() for v in (observation.watcher_id, observation.platform, observation.listing_id, observation.reason)) or observation.verdict not in VERDICTS:
             raise ValueError('Identity, reason, and a valid prefilter verdict are required')
         with self.engine.begin() as conn:
-            now = _now(conn)
+            now = now or _now(conn)
             factory = sqlite_insert if conn.dialect.name == 'sqlite' else pg_insert
             images = None
             if observation.image_urls:
@@ -166,7 +171,8 @@ class Repository:
             return _record(conn.execute(select(Offer.__table__).where(*identity)).mappings().one()), created
 
     def claim(self, stage: str, owner: str, limit: int, lease_seconds: int, *,
-              watcher_id: str | None = None, platform: str | None = None):
+              watcher_id: str | None = None, platform: str | None = None,
+              newest_first: bool = False):
         if stage not in STEPS or not isinstance(owner, str) or not owner.strip() or limit < 1 or lease_seconds < 1:
             raise ValueError('Valid work stage, owner, positive limit and lease required')
         for name, value in (('watcher_id', watcher_id), ('platform', platform)):
@@ -187,8 +193,12 @@ class Repository:
                 eligible.append(Offer.platform == platform)
             # Never-attempted rows outrank retried rows; among retried rows the
             # oldest deferral goes first so a fresh failure cannot retake the head.
-            order = (case((Offer.defer_until.is_(None), 0), else_=1),
-                     Offer.defer_until, Offer.id)
+            # Freshness-sensitive callers can ask for newest-first ordering.
+            if newest_first:
+                order = (Offer.first_seen_at.desc(), Offer.id.asc())
+            else:
+                order = (case((Offer.defer_until.is_(None), 0), else_=1),
+                         Offer.defer_until, Offer.id)
             # PostgreSQL locks candidates; SQLite serializes the atomic UPDATE/RETURNING.
             for _ in range(limit):
                 candidate = select(Offer.id).where(*eligible).order_by(*order).limit(1)
@@ -279,6 +289,47 @@ class Repository:
             if row is None:
                 raise StaleClaim('Claim expired, replaced, or already completed')
             return _record(row)
+
+    def expire_aged_needs_detail(self, watcher_id: str, platform: str, cutoff, *,
+                                 reason: str) -> int:
+        """Archive fenced-stale needs_detail rows older than cutoff, with audit events."""
+        if not isinstance(watcher_id, str) or not watcher_id.strip():
+            raise ValueError('watcher_id must be non-empty')
+        if not isinstance(platform, str) or not platform.strip():
+            raise ValueError('platform must be non-empty')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('reason must be non-empty')
+        with self.engine.begin() as conn:
+            if conn.dialect.name == 'sqlite':
+                conn.exec_driver_sql('BEGIN IMMEDIATE')
+            now = _now(conn)
+            ids = conn.scalars(
+                select(Offer.id).where(
+                    Offer.review_status == 'needs_detail',
+                    Offer.watcher_id == watcher_id,
+                    Offer.platform == platform,
+                    Offer.first_seen_at < cutoff)).all()
+            if not ids:
+                return 0
+            ids = [int(value) for value in ids]
+            conn.execute(update(Offer).where(Offer.id.in_(ids)).values(
+                review_status='archived', stage='detail_expired', reason=reason,
+                lease_owner=None, lease_token=None, lease_expires_at=None,
+                processing_at=None, defer_until=None))
+            conn.execute(insert(OfferEvent), [
+                {'offer_id': offer_id, 'event_type': 'backlog_cleanup', 'occurred_at': now,
+                 'stage': 'detail_expired', 'action': 'archive', 'reason': reason}
+                for offer_id in ids])
+            return len(ids)
+
+    def release_reason_count(self, offer_id: int, reason_prefix: str) -> int:
+        """Count prior releases with a matching reason prefix for bounded review deferrals."""
+        with self.engine.connect() as conn:
+            return int(conn.scalar(
+                select(func.count()).select_from(OfferEvent).where(
+                    OfferEvent.offer_id == offer_id,
+                    OfferEvent.event_type == 'released',
+                    OfferEvent.reason.like(reason_prefix + '%'))) or 0)
 
     def detail_evidence_attempts(self, offer_id: int) -> int:
         """Count policy-marked deterministic detail evidence attempts for one offer."""
