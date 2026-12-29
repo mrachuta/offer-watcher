@@ -39,6 +39,10 @@ class SessionRefreshError(AcquisitionError):
     reason = 'session_refresh'
 
 
+class ListingGoneError(AcquisitionError):
+    reason = 'listing_gone'
+
+
 class UnexpectedHostError(AcquisitionError):
     reason = 'unexpected_host'
 

@@ -230,6 +230,9 @@ window, while unit-only, calendar-only, conflicting, or missing labels remain
 `platforms.vinted.detail_max_attempts` (default 3): after that many
 `detail_incomplete` attempts the offer is terminally rejected with an explicit
 reason; FX-unavailable and future-timestamp retries remain unbounded.
+Vinted detail HTTP 404/410 responses are treated as terminal deleted/gone
+listings and rejected immediately with an explicit reason; other acquisition
+failures stay retryable and include the HTTP status in their durable reason.
 Vinted card ingestion applies the catalog veto immediately for recognized
 set-number cards: out-of-policy years, excluded themes, and accessory-only
 listings reject without a detail fetch. Eligible detail claims rotate

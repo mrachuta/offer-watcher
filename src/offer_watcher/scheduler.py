@@ -15,7 +15,7 @@ from .olx import OlxHttpAdapter
 from .repository import Repository, StaleClaim
 from .state import RuntimeStore, TickLockLost
 from .transports import (
-    AcquisitionError, BlockedError, RateLimitedError, SessionRefreshError,
+    AcquisitionError, BlockedError, ListingGoneError, RateLimitedError, SessionRefreshError,
     UnrecognizedPageError, UrllibHttpTransport, sanitize_route,
 )
 from .vinted import VintedBrowserAdapter
@@ -368,10 +368,23 @@ def _run_vinted_body(repository, store, watcher, platform_cfg, adapter, now, cat
                 _rate_limit(store, watcher.id, 'vinted', exc, platform_cfg, now, phase='detail',
                             summary=summary, guard=guard)
                 return 'rate_limited'
+            except ListingGoneError as exc:
+                try:
+                    repository.complete(
+                        claim, 'rejected',
+                        f'detail verification failed: Vinted listing is gone (HTTP {exc.status})',
+                        action='detail',
+                        metadata={'detail_fetch': {'status': exc.status, 'route': exc.route}})
+                except StaleClaim:
+                    summary['details_released'] += 1
+                    continue
+                summary['details_rejected'] += 1
+                continue
             except AcquisitionError as exc:
+                status_suffix = f', HTTP {exc.status}' if exc.status else ''
                 try:
                     repository.record_detail_incomplete(
-                        claim, f'detail fetch failed ({exc.reason})',
+                        claim, f'detail fetch failed ({exc.reason}{status_suffix})',
                         retry_after_seconds=platform_cfg.detail_retry_delay_seconds)
                 except StaleClaim:
                     summary['details_released'] += 1

@@ -8,7 +8,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from .listings import ListingPrice, NormalizedListing, ParseResult
 from .transports import (
     AcquisitionError, BlockedError, HttpTransport, ItemIdMismatchError,
-    RateLimitedError, SessionRefreshError, UnrecognizedPageError,
+    ListingGoneError, RateLimitedError, SessionRefreshError, UnrecognizedPageError,
     UnexpectedHostError, UnexpectedRouteError, parse_retry_after, sanitize_route,
 )
 
@@ -280,7 +280,7 @@ def vinted_item_url(listing_id):
     return f'https://www.vinted.pl/items/{listing_id}'
 
 
-def _response_failure(result, now, platform_name='Vinted'):
+def _response_failure(result, now, platform_name='Vinted', *, detail=False):
     route = sanitize_route(result.final_url or '')
     retry_after = parse_retry_after(result.header('retry-after'), now)
     if result.status == 403:
@@ -289,6 +289,9 @@ def _response_failure(result, now, platform_name='Vinted'):
     if result.status == 429:
         raise RateLimitedError(f'{platform_name} returned HTTP 429', status=429,
                                retry_after=retry_after, route=route)
+    if detail and result.status in (404, 410):
+        raise ListingGoneError(f'{platform_name} listing is gone (HTTP {result.status})',
+                               status=result.status, retry_after=retry_after, route=route)
     if result.status >= 400:
         raise AcquisitionError(f'{platform_name} returned HTTP {result.status}',
                                status=result.status, retry_after=retry_after, route=route)
@@ -350,7 +353,7 @@ class VintedBrowserAdapter(VintedHtmlAdapter):
     def fetch_detail(self, listing_id, *, now=None, expected_url=None):
         url = expected_url or vinted_item_url(listing_id)
         result = self.transport.fetch(url, timeout=self.timeout, max_bytes=self.max_bytes)
-        _response_failure(result, now)
+        _response_failure(result, now, detail=True)
         final = result.final_url or url
         item_id, route = _validate_vinted_route(final, catalog=False)
         if item_id != str(listing_id):

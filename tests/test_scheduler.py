@@ -368,6 +368,54 @@ def test_vinted_detail_403_holds_and_does_not_strand_batch_claims(tmp_path):
         repo.engine.dispose()
 
 
+@pytest.mark.parametrize('status', [404, 410])
+def test_vinted_detail_gone_rejects_listing_terminally(tmp_path, status):
+    url = migrate(tmp_path / f'scratch-{status}.db')
+    repo = Repository(url)
+    searched = vinted_search_url('vintage lego')
+    catalog = {'status': 200, 'body_file': str(FIXTURES / 'vinted_catalog_synthetic.html')}
+    transport = FixtureTransport({
+        searched: catalog,
+        vinted_item_url('111'): {'status': status, 'body': 'Page not found'},
+    })
+    try:
+        result = run_tick(repo, configure('vinted', max_detail_fetches=1), 'vinted',
+                          now=NOW, transport=transport, force=True)
+        assert result.status == 'ok'
+        assert result.summary['details_rejected'] == 1
+        assert result.summary['details_deferred'] == 0
+        assert result.summary['failure'] is None
+        offers, events, _ = snapshot(url)
+        assert offers['111'].review_status == 'rejected'
+        assert f'listing is gone (HTTP {status})' in offers['111'].reason
+        assert events[-1].event_type == 'transition'
+    finally:
+        repo.engine.dispose()
+
+
+def test_vinted_detail_503_stays_retryable_with_status_reason(tmp_path):
+    url = migrate(tmp_path / 'scratch.db')
+    repo = Repository(url)
+    searched = vinted_search_url('vintage lego')
+    catalog = {'status': 200, 'body_file': str(FIXTURES / 'vinted_catalog_synthetic.html')}
+    transport = FixtureTransport({
+        searched: catalog,
+        vinted_item_url('111'): {'status': 503, 'body': 'temporary'},
+    })
+    try:
+        result = run_tick(repo, configure('vinted', max_detail_fetches=1), 'vinted',
+                          now=NOW, transport=transport, force=True)
+        assert result.status == 'ok'
+        assert result.summary['details_deferred'] == 1
+        assert result.summary['details_rejected'] == 0
+        assert result.summary['failure'] == 'acquisition_failed'
+        offers, _, _ = snapshot(url)
+        assert offers['111'].review_status == 'needs_detail'
+        assert offers['111'].reason == 'detail fetch failed (acquisition_failed, HTTP 503)'
+    finally:
+        repo.engine.dispose()
+
+
 def test_vinted_detail_interstitial_holds_and_releases_claim(tmp_path):
     url = migrate(tmp_path / 'scratch.db')
     repo = Repository(url)
